@@ -198,14 +198,14 @@ jobs:
             dart run flutter_launcher_icons 2>&1
           fi
 
-      # ----- Fix iOS deployment target -----
-      - name: Fix iOS deployment target
+      # ----- Align with Flutter's iOS engine deployment target -----
+      - name: Set iOS deployment target
         run: |
           cd admin_panel/ios
           if grep -q "platform :ios" Podfile; then
-            sed -i '' "s/platform :ios, '.*'/platform :ios, '13.0'/" Podfile
+            sed -i '' "s/platform :ios, '.*'/platform :ios, '15.0'/" Podfile
           else
-            sed -i '' "1s/^/platform :ios, '13.0'\n/" Podfile
+            sed -i '' "1s/^/platform :ios, '15.0'\n/" Podfile
           fi
 
       # ----- Cache CocoaPods (Pods + specs repo) -----

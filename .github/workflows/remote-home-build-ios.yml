@@ -411,16 +411,16 @@ jobs:
             echo "✅ GoogleService-Info.plist already in Xcode project"
           fi
 
-      # ----- Fix iOS deployment target -----
-      - name: Fix iOS deployment target
+      # ----- Align with Flutter's iOS engine deployment target -----
+      - name: Set iOS deployment target
         working-directory: remote_home
         run: |
           cd ios
           # Update or add Podfile minimum iOS version
           if grep -q "platform :ios" Podfile; then
-            sed -i '' "s/platform :ios, '.*'/platform :ios, '13.0'/" Podfile
+            sed -i '' "s/platform :ios, '.*'/platform :ios, '15.0'/" Podfile
           else
-            sed -i '' "1s/^/platform :ios, '13.0'\n/" Podfile
+            sed -i '' "1s/^/platform :ios, '15.0'\n/" Podfile
           fi
 
       # ----- Cache CocoaPods (Pods + specs repo) -----

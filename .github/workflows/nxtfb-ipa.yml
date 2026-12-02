@@ -1,0 +1,236 @@
+name: Build NXTFB production IPA
+
+# Production: one NXTFB.dylib (EasyFB + PiPFB + NotiFB, logging and Safe Mode
+# compiled out) injected into the Facebook IPA attached to the `fbn-ipa-latest`
+# release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
+# (FB_PRODUCTION build of the same files). Runs when that release is published,
+# manually, or automatically once every test dylib build for a commit on main
+# has succeeded (promotion: production never ships code the test builds failed).
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_tag:
+        description: "Release tag holding the decrypted Facebook IPA"
+        required: false
+        default: "fbn-ipa-latest"
+        type: string
+      display_name:
+        description: "App display name"
+        required: false
+        default: "Facebook"
+        type: string
+      bundle_id:
+        description: "Bundle ID"
+        required: false
+        default: "com.facebook.Facebook"
+        type: string
+      whats_new:
+        description: "What's New lines for the repo source (one per line; blank uses the default)"
+        required: false
+        default: ""
+        type: string
+  release:
+    types: [published]
+  repository_dispatch:
+    types: [build-nxtfb-ipa]
+  workflow_run:
+    workflows: ["Build EasyFB dylib", "Build PiPFB dylib", "Build NotiFB dylib"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  # Promotion gate: each test build triggers this when it completes; only the
+  # last one to finish for a commit, with all of them green, promotes it.
+  gate:
+    if: github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    outputs:
+      promote: ${{ steps.check.outputs.promote }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "Test build $CONCLUSION for $SHA; production not promoted."
+            echo "promote=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" --jq '
+            [.workflow_runs[] | select(.name == "Build EasyFB dylib" or .name == "Build PiPFB dylib" or .name == "Build NotiFB dylib")]
+            | group_by(.name) | map(max_by(.created_at))')
+          PENDING=$(echo "$RUNS" | jq '[.[] | select(.status != "completed")] | length')
+          FAILED=$(echo "$RUNS" | jq '[.[] | select(.status == "completed" and .conclusion != "success")] | length')
+          echo "$RUNS" | jq -r '.[] | "\(.name): \(.status) \(.conclusion // "-")"'
+          if [ "$PENDING" = "0" ] && [ "$FAILED" = "0" ]; then
+            echo "All test builds for $SHA succeeded; promoting to production."
+            echo "promote=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Waiting for other test builds (pending=$PENDING failed=$FAILED)."
+            echo "promote=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: gate
+    if: >-
+      always() &&
+      (needs.gate.result == 'skipped' || needs.gate.outputs.promote == 'true') &&
+      (github.event_name != 'release' || github.event.release.tag_name == 'fbn-ipa-latest')
+    # Job-level so a "not yet" gate never cancels a running production build.
+    concurrency:
+      group: nxtfb-ipa-build
+      cancel-in-progress: true
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IPA_TAG: ${{ github.event.inputs.ipa_tag || github.event.client_payload.ipa_tag || 'fbn-ipa-latest' }}
+      DISPLAY_NAME: ${{ github.event.inputs.display_name || github.event.client_payload.display_name || 'Facebook' }}
+      BUNDLE_ID: ${{ github.event.inputs.bundle_id || github.event.client_payload.bundle_id || 'com.facebook.Facebook' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Promotion builds exactly the commit the test dylibs were built from.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 1
+          lfs: false
+
+      - name: Select Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XCODE_PATH" ]; then
+            echo "::error::No Xcode found"
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_PATH"
+          echo "Using: $(xcodebuild -version)"
+
+      - name: Build NXTFB.dylib
+        working-directory: ios_dylibs
+        run: |
+          chmod +x scripts/ci-build-nxtfb.sh scripts/build.sh
+          ./scripts/ci-build-nxtfb.sh
+          test -f build/NXTFB.dylib
+          ls -lh build/NXTFB.dylib
+
+      - name: Fetch Facebook IPA
+        run: |
+          ASSET=$(gh release view "$IPA_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '[.assets[].name | select(endswith(".ipa"))][0] // empty' || true)
+          if [ -z "$ASSET" ]; then
+            echo "::error::Release '$IPA_TAG' has no .ipa asset. Upload the decrypted Facebook IPA to that release."
+            exit 1
+          fi
+          echo "Downloading $ASSET from $IPA_TAG"
+          gh release download "$IPA_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --output facebook.ipa --clobber
+          python3 - << 'PYEOF'
+          import os, plistlib, re, zipfile
+          with zipfile.ZipFile("facebook.ipa") as ipa:
+              plists = [n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+              if len(plists) != 1:
+                  raise SystemExit("::error::Not a Facebook IPA: expected one Payload/*.app/Info.plist")
+              info = plistlib.loads(ipa.read(plists[0]))
+          version = info.get("CFBundleShortVersionString", "unknown")
+          build = info.get("CFBundleVersion", "unknown")
+          print(f"Facebook {version} ({build})")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"FB_VERSION={version}\nFB_BUILD={build}\n")
+          PYEOF
+          ls -lh facebook.ipa
+
+      - name: Prepare IPA (launcher icons, background audio + location)
+        run: |
+          python3 ios_dylibs/scripts/add_app_icons.py facebook.ipa facebook.ipa
+          python3 ios_dylibs/scripts/enable_background_audio.py facebook.ipa prepared.ipa --mode location
+
+      - name: Install cyan (pyzule-rw)
+        run: |
+          brew install ldid
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+
+      - name: Inject NXTFB.dylib
+        run: |
+          OUT="Easyfb-${FB_VERSION}.ipa"
+          cyan -i prepared.ipa \
+               -o "$OUT" \
+               -uwef ios_dylibs/build/NXTFB.dylib \
+               -n "$DISPLAY_NAME" \
+               -b "$BUNDLE_ID" \
+               -s
+          test -f "$OUT"
+          unzip -l "$OUT" | grep -q 'NXTFB.dylib' || { echo "::error::NXTFB.dylib missing from $OUT"; exit 1; }
+          # Download Live Activity (Dynamic Island); added after cyan so extension stripping can't drop it.
+          python3 ios_dylibs/scripts/add_live_activity.py "$OUT" "$OUT" ios_dylibs/build/EasyfbLiveActivity.appex
+          unzip -l "$OUT" | grep -q 'PlugIns/EasyfbLiveActivity.appex/EasyfbLiveActivity$' || { echo "::error::EasyfbLiveActivity.appex missing from $OUT"; exit 1; }
+          echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
+          ls -lh "$OUT"
+
+      - name: Write repo metadata
+        # repo.nxtwizard.com reads <ipa>.json for What's New and Permissions.
+        env:
+          WHATS_NEW: ${{ github.event.inputs.whats_new || github.event.client_payload.whats_new || '' }}
+        run: |
+          META="${IPA_OUT%.ipa}.json"
+          rm -rf meta && mkdir meta
+          python3 - "$IPA_OUT" meta << 'PYEOF'
+          import plistlib, re, sys, zipfile
+          ipa, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(ipa) as z:
+              name = next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              info = plistlib.loads(z.read(name))
+              binary = name.rsplit("/", 1)[0] + "/" + info["CFBundleExecutable"]
+              open(f"{out}/Info.plist", "wb").write(z.read(name))
+              open(f"{out}/binary", "wb").write(z.read(binary))
+          PYEOF
+          ldid -e meta/binary > meta/entitlements.plist 2>/dev/null || true
+          python3 - "$META" << 'PYEOF'
+          import json, os, plistlib, sys
+          info = plistlib.load(open("meta/Info.plist", "rb"))
+          privacy = {k: v for k, v in info.items() if k.startswith("NS") and k.endswith("UsageDescription") and isinstance(v, str)}
+          entitlements = []
+          raw = open("meta/entitlements.plist", "rb").read().strip()
+          if raw:
+              try:
+                  entitlements = sorted(plistlib.loads(raw).keys())
+              except Exception as error:
+                  print(f"::warning::Could not read entitlements: {error}")
+          version = os.environ["FB_VERSION"]
+          lines = [l.strip().lstrip("-").strip() for l in os.environ.get("WHATS_NEW", "").splitlines() if l.strip()]
+          if not lines:
+              lines = [f"Based on Facebook {version}", "Latest EasyFB, PiPFB and NotiFB built in"]
+          meta = {
+              "whatsNew": "This update contains the following changes:\n\n" + "\n".join(f"- {l}" for l in lines),
+              "privacy": dict(sorted(privacy.items())),
+              "entitlements": entitlements,
+              "minOSVersion": info.get("MinimumOSVersion", ""),
+          }
+          json.dump(meta, open(sys.argv[1], "w"), indent=2)
+          print(f"{len(privacy)} privacy strings, {len(entitlements)} entitlements, iOS {meta['minOSVersion']}+")
+          PYEOF
+          rm -rf meta
+          echo "META_OUT=$META" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        # Published as the nxtwizard account; NXTWIZARD_RELEASES_TOKEN is a
+        # fine-grained token from that account scoped to nxtwizard/nxtfb.
+        env:
+          GH_TOKEN: ${{ secrets.NXTWIZARD_RELEASES_TOKEN }}
+          RELEASE_REPO: nxtwizard/nxtfb
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::error::NXTWIZARD_RELEASES_TOKEN secret is not set."; exit 1; fi
+          TAG="nxtfb-ipa-$(date +%Y%m%d-%H%M%S)"
+          gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName --jq '.[].tagName' \
+            | grep '^nxtfb-ipa-' | while read -r OLD; do
+                gh release delete "$OLD" --repo "$RELEASE_REPO" --yes --cleanup-tag || true
+              done
+          gh release create "$TAG" "$IPA_OUT" "$META_OUT" ios_dylibs/build/NXTFB.dylib \
+            --repo "$RELEASE_REPO" \
+            --title "Easyfb ${FB_VERSION}" \
+            --notes "Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with NXTFB.dylib (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. Sign before installing."
+          echo "Published $TAG"

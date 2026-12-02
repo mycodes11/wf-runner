@@ -5,6 +5,12 @@ on:
     branches: [main]
     paths:
       - "ios_dylibs/src/PiPFB.m"
+      - "ios_dylibs/src/FBLicensing.h"
+      - "ios_dylibs/src/FBBrandMark.h"
+      - "ios_dylibs/src/FBSupport.h"
+      - "ios_dylibs/src/FBShortcutTiles.h"
+      - "ios_dylibs/src/FBKeepAlive.h"
+      - "ios_dylibs/src/FBBuild.h"
       - "ios_dylibs/src/fishhook.c"
       - "ios_dylibs/src/fishhook.h"
       - "ios_dylibs/PiP.plist"

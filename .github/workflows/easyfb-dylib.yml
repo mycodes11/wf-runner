@@ -6,10 +6,21 @@ on:
     paths:
       - "ios_dylibs/src/EasyFB.m"
       - "ios_dylibs/src/EasyFB.h"
+      - "ios_dylibs/src/EasyFB*.h"
+      - "ios_dylibs/src/FBLicensing.h"
+      - "ios_dylibs/src/FBBrandMark.h"
+      - "ios_dylibs/src/FBSupport.h"
+      - "ios_dylibs/src/FBShortcutTiles.h"
+      - "ios_dylibs/src/FBKeepAlive.h"
+      - "ios_dylibs/liveactivity/**"
+      - "ios_dylibs/src/FBBuild.h"
       - "ios_dylibs/src/fishhook.c"
       - "ios_dylibs/src/fishhook.h"
       - "ios_dylibs/EasyFB.plist"
       - "ios_dylibs/scripts/ci-build-easyfb.sh"
+      - "ios_dylibs/scripts/build.sh"
+      - "ios_dylibs/scripts/enable_background_audio.py"
+      - "ios_dylibs/tests/**"
   repository_dispatch:
     types: [build-easyfb-dylib]
   workflow_dispatch:

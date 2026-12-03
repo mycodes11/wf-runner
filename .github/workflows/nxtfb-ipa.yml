@@ -3,12 +3,34 @@ name: Build NXTFB production IPA
 # Production: one NXTFB.dylib (EasyFB + PiPFB + NotiFB, logging and Safe Mode
 # compiled out) injected into the Facebook IPA attached to the `fbn-ipa-latest`
 # release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
-# (FB_PRODUCTION build of the same files). Runs when that release is published,
-# manually, or automatically once every test dylib build for a commit on main
-# has succeeded (promotion: production never ships code the test builds failed).
+# (FB_PRODUCTION build of the same files).
+#
+# Manual only: a production release is a deliberate act with its own version
+# number. Run it from the Actions tab (or `gh workflow run nxtfb-ipa.yml -f
+# version=1.2.3`); the version is required and names the release. Pushes, test
+# dylib builds and a new Facebook IPA no longer start it.
+#
+# Versions: the last released version lives in ios_dylibs/PRODUCTION_VERSION
+# (absent until the first release, which is 1.0.0). The `version` field is
+# pre-filled with it, and a run is refused unless the number typed in is higher.
+# After a release the job records the new version in that file. It also
+# rewrites the field's default below so the form shows it next time, which
+# needs the optional secret WORKFLOW_UPDATE_TOKEN (a token allowed to change
+# workflow files; the built-in token is not). Without the secret the release
+# still works; only the pre-filled number stays behind.
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: "New release version. Pre-filled with the current one: change it to a higher number (e.g. 1.0.1)."
+        required: true
+        default: "1.0.0"   # current-production-version (rewritten by the release job)
+        type: string
+      whats_new:
+        description: "What's New lines for the repo source (one per line; blank uses the default)"
+        required: false
+        default: ""
+        type: string
       ipa_tag:
         description: "Release tag holding the decrypted Facebook IPA"
         required: false
@@ -24,64 +46,14 @@ on:
         required: false
         default: "com.facebook.Facebook"
         type: string
-      whats_new:
-        description: "What's New lines for the repo source (one per line; blank uses the default)"
-        required: false
-        default: ""
-        type: string
-  release:
-    types: [published]
-  repository_dispatch:
-    types: [build-nxtfb-ipa]
-  workflow_run:
-    workflows: ["Build EasyFB dylib", "Build PiPFB dylib", "Build NotiFB dylib"]
-    types: [completed]
-    branches: [main]
 
 permissions:
   contents: write
   actions: read
 
 jobs:
-  # Promotion gate: each test build triggers this when it completes; only the
-  # last one to finish for a commit, with all of them green, promotes it.
-  gate:
-    if: github.event_name == 'workflow_run'
-    runs-on: ubuntu-latest
-    outputs:
-      promote: ${{ steps.check.outputs.promote }}
-    steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
-          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-        run: |
-          if [ "$CONCLUSION" != "success" ]; then
-            echo "Test build $CONCLUSION for $SHA; production not promoted."
-            echo "promote=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" --jq '
-            [.workflow_runs[] | select(.name == "Build EasyFB dylib" or .name == "Build PiPFB dylib" or .name == "Build NotiFB dylib")]
-            | group_by(.name) | map(max_by(.created_at))')
-          PENDING=$(echo "$RUNS" | jq '[.[] | select(.status != "completed")] | length')
-          FAILED=$(echo "$RUNS" | jq '[.[] | select(.status == "completed" and .conclusion != "success")] | length')
-          echo "$RUNS" | jq -r '.[] | "\(.name): \(.status) \(.conclusion // "-")"'
-          if [ "$PENDING" = "0" ] && [ "$FAILED" = "0" ]; then
-            echo "All test builds for $SHA succeeded; promoting to production."
-            echo "promote=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Waiting for other test builds (pending=$PENDING failed=$FAILED)."
-            echo "promote=false" >> "$GITHUB_OUTPUT"
-          fi
-
   build:
-    needs: gate
-    if: >-
-      always() &&
-      (needs.gate.result == 'skipped' || needs.gate.outputs.promote == 'true') &&
-      (github.event_name != 'release' || github.event.release.tag_name == 'fbn-ipa-latest')
-    # Job-level so a "not yet" gate never cancels a running production build.
+    # One production build at a time; a newer manual run replaces an older one.
     concurrency:
       group: nxtfb-ipa-build
       cancel-in-progress: true
@@ -89,17 +61,45 @@ jobs:
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
-      IPA_TAG: ${{ github.event.inputs.ipa_tag || github.event.client_payload.ipa_tag || 'fbn-ipa-latest' }}
-      DISPLAY_NAME: ${{ github.event.inputs.display_name || github.event.client_payload.display_name || 'Facebook' }}
-      BUNDLE_ID: ${{ github.event.inputs.bundle_id || github.event.client_payload.bundle_id || 'com.facebook.Facebook' }}
+      IPA_TAG: ${{ inputs.ipa_tag || 'fbn-ipa-latest' }}
+      DISPLAY_NAME: ${{ inputs.display_name || 'Facebook' }}
+      BUNDLE_ID: ${{ inputs.bundle_id || 'com.facebook.Facebook' }}
+      RELEASE_VERSION_INPUT: ${{ inputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # Promotion builds exactly the commit the test dylibs were built from.
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # Builds the commit of the branch the run was started from.
+          ref: ${{ github.sha }}
           fetch-depth: 1
           lfs: false
+
+      - name: Check release version
+        # Typed in by hand for every production release; must be higher than
+        # the last released version (ios_dylibs/PRODUCTION_VERSION).
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, sys
+          typed = os.environ.get("RELEASE_VERSION_INPUT", "")
+          version = re.sub(r"\s+", "", typed).lstrip("vV")
+          if not re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", version):
+              sys.exit(f"::error::Release version '{typed}' is not valid. Use numbers separated by dots, for example 1.0.1.")
+          current = ""
+          try:
+              current = open("ios_dylibs/PRODUCTION_VERSION", encoding="utf-8").read().strip()
+          except FileNotFoundError:
+              pass
+          key = lambda text: tuple(int(part) for part in text.split("."))
+          if current and re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", current):
+              width = max(len(key(version)), len(key(current)))
+              pad = lambda value: key(value) + (0,) * (width - len(key(value)))
+              if pad(version) <= pad(current):
+                  sys.exit(f"::error::Version {version} is not higher than the current release {current}. "
+                           f"Change the version field to a new, higher number.")
+          print(f"Production release version: {version} (current: {current or 'none, first release'})")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"APP_VERSION={version}\nPREVIOUS_VERSION={current}\n")
+          PYEOF
 
       - name: Select Xcode
         run: |
@@ -115,7 +115,10 @@ jobs:
         working-directory: ios_dylibs
         run: |
           chmod +x scripts/ci-build-nxtfb.sh scripts/build.sh
-          ./scripts/ci-build-nxtfb.sh
+          # The release version is compiled in and shown in Help & Support as "EasyFB version".
+          NXTFB_RELEASE_VERSION="$APP_VERSION" ./scripts/ci-build-nxtfb.sh
+          strings -n 3 build/NXTFB.dylib > "$RUNNER_TEMP/nxtfb-strings.txt"
+          grep -Fxq "$APP_VERSION" "$RUNNER_TEMP/nxtfb-strings.txt" || { echo "::error::Release version $APP_VERSION is not in NXTFB.dylib"; exit 1; }
           test -f build/NXTFB.dylib
           ls -lh build/NXTFB.dylib
 
@@ -156,7 +159,7 @@ jobs:
 
       - name: Inject NXTFB.dylib
         run: |
-          OUT="Easyfb-${FB_VERSION}.ipa"
+          OUT="Easyfb-${APP_VERSION}.ipa"
           cyan -i prepared.ipa \
                -o "$OUT" \
                -uwef ios_dylibs/build/NXTFB.dylib \
@@ -174,7 +177,7 @@ jobs:
       - name: Write repo metadata
         # repo.nxtwizard.com reads <ipa>.json for What's New and Permissions.
         env:
-          WHATS_NEW: ${{ github.event.inputs.whats_new || github.event.client_payload.whats_new || '' }}
+          WHATS_NEW: ${{ inputs.whats_new || '' }}
         run: |
           META="${IPA_OUT%.ipa}.json"
           rm -rf meta && mkdir meta
@@ -205,6 +208,9 @@ jobs:
           if not lines:
               lines = [f"Based on Facebook {version}", "Latest EasyFB, PiPFB and NotiFB built in"]
           meta = {
+              "version": os.environ["APP_VERSION"],
+              "facebookVersion": version,
+              "facebookBuild": os.environ.get("FB_BUILD", ""),
               "whatsNew": "This update contains the following changes:\n\n" + "\n".join(f"- {l}" for l in lines),
               "privacy": dict(sorted(privacy.items())),
               "entitlements": entitlements,
@@ -231,6 +237,65 @@ jobs:
               done
           gh release create "$TAG" "$IPA_OUT" "$META_OUT" ios_dylibs/build/NXTFB.dylib \
             --repo "$RELEASE_REPO" \
-            --title "Easyfb ${FB_VERSION}" \
-            --notes "Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with NXTFB.dylib (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. Sign before installing."
-          echo "Published $TAG"
+            --title "Easyfb ${APP_VERSION}" \
+            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with NXTFB.dylib (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. Sign before installing."
+          echo "Published $TAG as Easyfb ${APP_VERSION} (Facebook ${FB_VERSION})"
+
+      - name: Record release version
+        # The release is already published; a problem here only leaves the
+        # version file / pre-filled field behind and is reported as a warning.
+        continue-on-error: true
+        env:
+          WORKFLOW_UPDATE_TOKEN: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          record() {
+            git fetch --depth 1 origin "$BRANCH" && git checkout -B "$BRANCH" FETCH_HEAD
+            printf '%s\n' "$APP_VERSION" > ios_dylibs/PRODUCTION_VERSION
+            git add ios_dylibs/PRODUCTION_VERSION
+            if [ "$1" = "with-form" ]; then
+              python3 - << 'PYEOF'
+          import os, re
+          path = ".github/workflows/nxtfb-ipa.yml"
+          text = open(path, encoding="utf-8", newline="").read()
+          updated, count = re.subn(r'default: "[^"]*"(\s*# current-production-version)',
+                                   lambda match: f'default: "{os.environ["APP_VERSION"]}"{match.group(1)}', text)
+          if count != 1:
+              raise SystemExit("::warning::Version field marker not found; the pre-filled version was not updated.")
+          open(path, "w", encoding="utf-8", newline="").write(updated)
+          PYEOF
+              git add .github/workflows/nxtfb-ipa.yml
+            fi
+            git diff --cached --quiet && { echo "Version already recorded."; return 0; }
+            git commit -q -m "ios_dylibs: production release ${APP_VERSION} [skip ci]"
+            git push -q origin "HEAD:$BRANCH"
+          }
+          if [ -n "$WORKFLOW_UPDATE_TOKEN" ]; then
+            # A token allowed to change workflow files: version file + the form's pre-filled number.
+            git config --unset-all http.https://github.com/.extraheader || true
+            git remote set-url origin "https://x-access-token:${WORKFLOW_UPDATE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            if record with-form || record with-form; then
+              echo "Recorded ${APP_VERSION}; the version field now shows it."
+              exit 0
+            fi
+            echo "::warning::Could not update the version field with WORKFLOW_UPDATE_TOKEN; recording the version file only."
+            git reset -q --hard
+            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          if record file-only || record file-only; then
+            echo "Recorded ${APP_VERSION} in ios_dylibs/PRODUCTION_VERSION."
+            [ -n "$WORKFLOW_UPDATE_TOKEN" ] || echo "::notice::Released ${APP_VERSION}. The version field still shows its old number: add the WORKFLOW_UPDATE_TOKEN secret to have it updated automatically."
+          else
+            echo "::warning::Released ${APP_VERSION}, but ios_dylibs/PRODUCTION_VERSION could not be updated. Set it to ${APP_VERSION} by hand."
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Easyfb ${APP_VERSION:-?}"
+            echo "- Previous release: ${PREVIOUS_VERSION:-none}"
+            echo "- Facebook: ${FB_VERSION:-?} (${FB_BUILD:-?})"
+          } >> "$GITHUB_STEP_SUMMARY"

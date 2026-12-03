@@ -48,95 +48,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      # ----- Logging preference & helpers (managed by SpaceNxt) -----
-      # SpaceNxt-Logging-v7
-      - name: Check logging preference
-        id: logging
-        shell: bash
-        env:
-          FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
-          FIREBASE_AUTH: ${{ secrets.FIREBASE_DATABASE_SECRET }}
-        run: |
-          # Read logging preference from Firebase
-          LOGGING=$(curl -sf "${FIREBASE_DATABASE_URL}/settings/workflows/easyfb-dylib_yml/loggingEnabled.json?auth=${FIREBASE_AUTH}" 2>/dev/null || echo "true")
-          LOGGING=$(echo "$LOGGING" | tr -d '"')
-          if [ "$LOGGING" = "false" ]; then
-            export ENABLE_LOGGING=false
-            echo "ENABLE_LOGGING=false" >> $GITHUB_ENV
-            echo "📝 Logging: DISABLED"
-          else
-            export ENABLE_LOGGING=true
-            echo "ENABLE_LOGGING=true" >> $GITHUB_ENV
-            echo "📝 Logging: ENABLED"
-            # Export Firebase credentials for current & subsequent steps
-            export FIREBASE_DATABASE_URL="${FIREBASE_DATABASE_URL}"
-            export FIREBASE_AUTH="${FIREBASE_AUTH}"
-            echo "FIREBASE_DATABASE_URL=${FIREBASE_DATABASE_URL}" >> $GITHUB_ENV
-            echo "FIREBASE_AUTH=${FIREBASE_AUTH}" >> $GITHUB_ENV
-            # Generate log session ID
-            export PENDING_ID="easyfb-dylib_yml-${GITHUB_RUN_ID}"
-            echo "PENDING_ID=$PENDING_ID" >> $GITHUB_ENV
-            # Register in buildReleases so app can discover this log session
-            curl -sf -X PUT "${FIREBASE_DATABASE_URL}/buildReleases/${PENDING_ID}.json?auth=${FIREBASE_AUTH}" \
-              -H "Content-Type: application/json" \
-              -d "{\"id\":\"${PENDING_ID}\",\"workflow\":\"easyfb-dylib.yml\",\"platform\":\"workflow\",\"status\":\"building\",\"createdAt\":$(date +%s000),\"runId\":\"${GITHUB_RUN_ID}\",\"source\":\"workflow\"}" > /dev/null 2>&1 || true
-          fi
-          # Define firebase_log helper - respects ENABLE_LOGGING env var
-          # Usage: /tmp/firebase_log.sh "step_name" "message"
-          cat > /tmp/firebase_log.sh << 'LOGHELPER'
-          #!/bin/bash
-          if [ "$ENABLE_LOGGING" != "true" ]; then exit 0; fi
-          STEP="$1"; TEXT="$2"
-          if [ -n "$FIREBASE_DATABASE_URL" ] && [ -n "$FIREBASE_AUTH" ] && [ -n "$PENDING_ID" ]; then
-            ESCAPED=$(echo "$TEXT" | jq -Rs .)
-            curl -sf -X POST "${FIREBASE_DATABASE_URL}/buildLogs/${PENDING_ID}/lines.json?auth=${FIREBASE_AUTH}" \
-              -H "Content-Type: application/json" \
-              -d "{\"step\":\"${STEP}\",\"text\":${ESCAPED},\"ts\":$(date +%s000)}" > /dev/null 2>&1 &
-          fi
-          LOGHELPER
-          chmod +x /tmp/firebase_log.sh
-          # Define stream_log - pipes command output to Firebase in real-time
-          # Usage: some_command 2>&1 | /tmp/stream_log.sh "step_name"
-          cat > /tmp/stream_log.sh << 'LOGFUNC'
-          #!/bin/bash
-          STEP_NAME="$1"
-          LOG_BUFFER=""
-          LINE_COUNT=0
-          while IFS= read -r line; do
-            echo "$line"
-            if [ "$ENABLE_LOGGING" != "true" ]; then continue; fi
-            LOG_BUFFER="${LOG_BUFFER}${line}\n"
-            LINE_COUNT=$((LINE_COUNT + 1))
-            if [ $LINE_COUNT -ge 10 ] || echo "$line" | grep -qE '^\[|✅|❌|⚠️|Error|error:|warning:'; then
-              if [ -n "$FIREBASE_DATABASE_URL" ] && [ -n "$FIREBASE_AUTH" ] && [ -n "$PENDING_ID" ]; then
-                ESCAPED=$(echo -e "$LOG_BUFFER" | jq -Rs .)
-                curl -sf -X POST "${FIREBASE_DATABASE_URL}/buildLogs/${PENDING_ID}/lines.json?auth=${FIREBASE_AUTH}" \
-                  -H "Content-Type: application/json" \
-                  -d "{\"step\":\"${STEP_NAME}\",\"text\":${ESCAPED},\"ts\":$(date +%s000)}" > /dev/null 2>&1 &
-              fi
-              LOG_BUFFER=""
-              LINE_COUNT=0
-            fi
-          done
-          if [ -n "$LOG_BUFFER" ] && [ "$ENABLE_LOGGING" = "true" ] && [ -n "$FIREBASE_DATABASE_URL" ] && [ -n "$FIREBASE_AUTH" ] && [ -n "$PENDING_ID" ]; then
-            ESCAPED=$(echo -e "$LOG_BUFFER" | jq -Rs .)
-            curl -sf -X POST "${FIREBASE_DATABASE_URL}/buildLogs/${PENDING_ID}/lines.json?auth=${FIREBASE_AUTH}" \
-              -H "Content-Type: application/json" \
-              -d "{\"step\":\"${STEP_NAME}\",\"text\":${ESCAPED},\"ts\":$(date +%s000)}" > /dev/null 2>&1 || true
-          fi
-          exit 0
-          LOGFUNC
-          chmod +x /tmp/stream_log.sh
-          # Write initial log entry directly (inline curl, no child process needed)
-          if [ "$ENABLE_LOGGING" = "true" ] && [ -n "$PENDING_ID" ]; then
-            curl -sf -X POST "${FIREBASE_DATABASE_URL}/buildLogs/${PENDING_ID}/lines.json?auth=${FIREBASE_AUTH}" \
-              -H "Content-Type: application/json" \
-              -d "{\"step\":\"init\",\"text\":\"🚀 Workflow started...\",\"ts\":$(date +%s000)}" > /dev/null 2>&1 || true
-          fi
-
       - name: Resolve source target
         run: |
-          [ -f /tmp/firebase_log.sh ] && /tmp/firebase_log.sh "Resolve source target" "▶️ Starting: Resolve source target" || true
           SOURCE_REPO="${{ github.event.inputs.source_repo || github.event.client_payload.source_repo || 'supulvinod/pro-nxt' }}"
           SOURCE_BRANCH="${{ github.event.inputs.branch || github.event.client_payload.branch || 'main' }}"
           echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
@@ -155,7 +68,6 @@ jobs:
 
       - name: Resolve build root
         run: |
-          [ -f /tmp/firebase_log.sh ] && /tmp/firebase_log.sh "Resolve build root" "▶️ Starting: Resolve build root" || true
           if [ -d "source/ios_dylibs" ]; then
             echo "BUILD_ROOT=source/ios_dylibs" >> "$GITHUB_ENV"
           elif [ -d "source" ]; then
@@ -170,7 +82,6 @@ jobs:
 
       - name: Select Xcode
         run: |
-          [ -f /tmp/firebase_log.sh ] && /tmp/firebase_log.sh "Select Xcode" "▶️ Starting: Select Xcode" || true
           XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
           if [ -z "$XCODE_PATH" ]; then
             echo "No Xcode found!"
@@ -183,7 +94,6 @@ jobs:
       - name: Build EasyFB dylib
         working-directory: ${{ env.BUILD_ROOT }}
         run: |
-          [ -f /tmp/firebase_log.sh ] && /tmp/firebase_log.sh "Build EasyFB dylib" "▶️ Starting: Build EasyFB dylib" || true
           chmod +x scripts/ci-build-easyfb.sh scripts/build.sh
           ./scripts/ci-build-easyfb.sh
           test -f build/EasyFB.dylib
@@ -194,7 +104,6 @@ jobs:
         env:
           PAT: ${{ secrets.SOURCE_REPO_PAT || github.token }}
         run: |
-          [ -f /tmp/firebase_log.sh ] && /tmp/firebase_log.sh "Create release in source repository" "▶️ Starting: Create release in source repository" || true
           PUBLIC_REPO="${SOURCE_REPO}"
           TAG="easyfb-dylib-$(date +%Y%m%d-%H%M%S)"
           PREFIX="easyfb-dylib-"
@@ -249,23 +158,3 @@ jobs:
             -H "Content-Type: application/octet-stream" \
             "${UPLOAD_URL}?name=EasyFB.dylib" \
             --data-binary @"${BUILD_ROOT}/build/EasyFB.dylib"
-
-
-      # ----- Log workflow completion (managed by SpaceNxt) -----
-      - name: Log workflow completion
-        if: always()
-        shell: bash
-        env:
-          FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
-          FIREBASE_AUTH: ${{ secrets.FIREBASE_DATABASE_SECRET }}
-        run: |
-          if [ "$ENABLE_LOGGING" = "true" ] && [ -n "$PENDING_ID" ] && [ -n "$FIREBASE_DATABASE_URL" ] && [ -n "$FIREBASE_AUTH" ]; then
-            STATUS="${{ job.status }}"
-            EMOJI="✅"; [ "$STATUS" = "failure" ] && EMOJI="❌"; [ "$STATUS" = "cancelled" ] && EMOJI="⚠️"
-            curl -sf -X POST "${FIREBASE_DATABASE_URL}/buildLogs/${PENDING_ID}/lines.json?auth=${FIREBASE_AUTH}" \
-              -H "Content-Type: application/json" \
-              -d "{\"step\":\"completion\",\"text\":\"${EMOJI} Workflow ${STATUS}\",\"ts\":$(date +%s000)}" > /dev/null 2>&1 || true
-            curl -sf -X PATCH "${FIREBASE_DATABASE_URL}/buildReleases/${PENDING_ID}.json?auth=${FIREBASE_AUTH}" \
-              -H "Content-Type: application/json" \
-              -d "{\"status\":\"${STATUS}\",\"completedAt\":$(date +%s000)}" > /dev/null 2>&1 || true
-          fi

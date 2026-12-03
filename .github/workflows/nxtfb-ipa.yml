@@ -171,6 +171,11 @@ jobs:
           # Download Live Activity (Dynamic Island); added after cyan so extension stripping can't drop it.
           python3 ios_dylibs/scripts/add_live_activity.py "$OUT" "$OUT" ios_dylibs/build/EasyfbLiveActivity.appex
           unzip -l "$OUT" | grep -q 'PlugIns/EasyfbLiveActivity.appex/EasyfbLiveActivity$' || { echo "::error::EasyfbLiveActivity.appex missing from $OUT"; exit 1; }
+          # Easyfb Links (Safari Web Extension): installs with the app, opens Facebook links from Safari in it.
+          python3 ios_dylibs/scripts/add_safari_extension.py "$OUT" "$OUT" ios_dylibs/build/EasyfbSafari.appex
+          for FILE in EasyfbSafari manifest.json config.js content.js; do
+            unzip -l "$OUT" | grep -q "PlugIns/EasyfbSafari.appex/$FILE\$" || { echo "::error::EasyfbSafari.appex/$FILE missing from $OUT"; exit 1; }
+          done
           echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
           ls -lh "$OUT"
 

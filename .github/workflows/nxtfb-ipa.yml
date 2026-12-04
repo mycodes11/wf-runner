@@ -20,10 +20,12 @@ name: Build NXTFB production IPA
 #
 # Versions: run without a version (the field empty, or left as it is pre-filled)
 # and the release is the current one + 0.0.1; type a higher number to choose it.
-# The current release is the higher of ios_dylibs/PRODUCTION_VERSION and the
-# version in the title of the published release ("Easyfb 1.0.3"); with neither,
-# the first release is 1.0.0. A number that is not higher than the current
-# release is not refused: the next one is released instead, and the run says so.
+# The current release is ios_dylibs/PRODUCTION_VERSION in the source repository,
+# written back by every release; without it the first release is 1.0.0. Release
+# titles are not read: until 2026-12-02 they carried Facebook's version
+# ("Easyfb 588.1.0"), which is not a release number. A number that is not higher
+# than the current release is not refused: the next one is released instead, and
+# the run says so.
 # After a release the job records the new version in that file. It also
 # rewrites the field's default below so the form shows it next time, which
 # needs the optional secret WORKFLOW_UPDATE_TOKEN (a token allowed to change
@@ -132,12 +134,9 @@ jobs:
         # Without a version (empty, or the pre-filled number left as it is) the
         # release is the current one + 0.0.1. A typed number is used when it is
         # higher than the current release.
-        env:
-          RELEASES_TOKEN: ${{ secrets.NXTWIZARD_RELEASES_TOKEN }}
-          RELEASE_REPO: nxtwizard/nxtfb
         run: |
           python3 - << 'PYEOF'
-          import json, os, re, subprocess, sys
+          import os, re, sys
           typed = os.environ.get("RELEASE_VERSION_INPUT", "")
           # The number alone: a runner that fills the field from this file's own default line
           # hands over the whole rest of that line ('"1.0.0"   # current-production-version ...').
@@ -154,32 +153,19 @@ jobs:
               parts = (list(key(text)) + [0, 0])[:3]
               parts[2] += 1
               return ".".join(str(part) for part in parts)
-          # The current release: the version file, and the title of the published release
-          # ("Easyfb 1.0.3"), whichever is higher. Where the file is not kept from one run to
-          # the next, the published release is what counts.
-          known = []
+          # The current release: the version file only. Every release writes it back to the source
+          # repository ("Record release version"). Release titles are not read: until 2026-12-02 they
+          # carried Facebook's version ("Easyfb 588.1.0"), and taking that for a release number made
+          # the run of 2026-12-04 release 588.1.1 instead of 1.0.0.
+          current = ""
           try:
               recorded = open("ios_dylibs/PRODUCTION_VERSION", encoding="utf-8").read().strip()
               if re.fullmatch(r"[0-9]+(\.[0-9]+){1,3}", recorded):
-                  known.append(recorded)
+                  current = recorded
+              elif recorded:
+                  print(f"::warning::ios_dylibs/PRODUCTION_VERSION holds '{recorded}', not a version: it is not used.")
           except FileNotFoundError:
               pass
-          token = os.environ.get("RELEASES_TOKEN", "")
-          if token:
-              try:
-                  listed = subprocess.run(
-                      ["gh", "release", "list", "--repo", os.environ["RELEASE_REPO"], "--limit", "50", "--json", "name"],
-                      capture_output=True, text=True, timeout=60, env={**os.environ, "GH_TOKEN": token})
-                  for release in json.loads(listed.stdout or "[]"):
-                      title = re.fullmatch(r"Easyfb ([0-9]+(\.[0-9]+){1,3})", release.get("name") or "")
-                      if title:
-                          known.append(title.group(1))
-              except Exception as problem:
-                  print(f"::warning::Could not read the published release ({problem}); the version file alone decides.")
-          current = ""
-          for candidate in known:
-              if not current or higher(candidate, current):
-                  current = candidate
           if not current:
               chosen, how = (version, "as typed") if version else ("1.0.0", "the first release")
           elif version and higher(version, current):

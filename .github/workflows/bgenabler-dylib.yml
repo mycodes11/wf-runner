@@ -1,0 +1,266 @@
+name: Build BGEnabler dylib
+
+# BGEnabler: a dylib for any app. It keeps the app working after the user leaves
+# it (a silent sound while the app is busy), so a download in Feather-like apps
+# is not cut when the app goes to the background.
+#
+# What a run makes, in a release of the source repository (tag
+# bgenabler-dylib-<time>; the release of the run before is replaced):
+#   BGEnabler.dylib          lets the app rest once it has been idle for 5 minutes
+#   BGEnabler-Always.dylib   never lets the app go while it is in the background
+#   <App>-BGEnabler.ipa      only with ipa_url: that app with the dylib inside and
+#                            the audio background mode added to its Info.plist
+#
+# Injecting a dylib is enough for an app that already allows background audio
+# (Feather does). iOS reads the background modes from the installed copy's
+# Info.plist, which a dylib cannot change: for any other app give ipa_url, and
+# sign and install the IPA of the release.
+#
+# Where it runs: in the repository that holds the sources, or in a separate
+# runner repository that holds only this file (as the other dylib workflows do).
+# That runner's log may be public, so the IPA link, the app's name and the IPA
+# itself never go to the log or to the run's artifacts: the link is read from
+# the event file (a step's expressions and env are printed before anything can
+# hide them), and the IPA is uploaded to the source repository's release only.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios_dylibs/src/BGEnabler.m"
+      - "ios_dylibs/scripts/ci-build-bgenabler.sh"
+      - "ios_dylibs/scripts/build.sh"
+      - "ios_dylibs/tests/verify_bgenabler.js"
+  repository_dispatch:
+    types: [build-bgenabler-dylib]
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Optional: https link to an app's IPA. The release then also has that app with BGEnabler inside and background audio allowed."
+        required: false
+        default: ""
+        type: string
+      mode:
+        description: "The dylib that goes into that IPA: smart (the app rests after 5 idle minutes) or always"
+        required: false
+        default: "smart"
+        type: string
+      source_repo:
+        description: "Optional source repo containing ios_dylibs (owner/repo)"
+        required: false
+        default: "supulvinod/pro-nxt"
+        type: string
+      branch:
+        description: "Optional source branch"
+        required: false
+        default: "main"
+        type: string
+
+concurrency:
+  group: dylib-build-bgenabler-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Resolve inputs
+        env:
+          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
+          SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
+          MODE_INPUT: ${{ github.event.inputs.mode || github.event.client_payload.mode }}
+        run: |
+          # The value alone: without quotes, spaces, or a comment handed over with it.
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
+          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
+          case "$(clean "$MODE_INPUT" | tr '[:upper:]' '[:lower:]')" in
+            always*) INJECT_PRODUCT="BGEnabler-Always" ;;
+            *) INJECT_PRODUCT="BGEnabler" ;;
+          esac
+          # The IPA link comes from the event file, hidden before anything else is printed,
+          # and is kept in a file: not in the environment, which every later step prints.
+          RAW_URL="$(python3 -c 'import json, os; event = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); print((event.get("inputs") or {}).get("ipa_url") or (event.get("client_payload") or {}).get("ipa_url") or "")')" \
+            || { echo "::error::The inputs of this run could not be read"; exit 1; }
+          IPA_URL="$(clean "$RAW_URL")"
+          HAVE_IPA=0
+          if [ -n "$IPA_URL" ]; then
+            echo "::add-mask::$IPA_URL"
+            case "$IPA_URL" in
+              https://*) ;;
+              *) echo "::error::ipa_url must be an https link to an .ipa file"; exit 1 ;;
+            esac
+            ( umask 077; printf '%s' "$IPA_URL" > "$RUNNER_TEMP/ipa_url" )
+            HAVE_IPA=1
+          fi
+          {
+            echo "SOURCE_REPO=$SOURCE_REPO"
+            echo "SOURCE_BRANCH=$SOURCE_BRANCH"
+            echo "INJECT_PRODUCT=$INJECT_PRODUCT"
+            echo "HAVE_IPA=$HAVE_IPA"
+          } >> "$GITHUB_ENV"
+          echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH"
+          if [ "$HAVE_IPA" = "1" ]; then
+            echo "An IPA link was given: $INJECT_PRODUCT.dylib goes into that app"
+          else
+            echo "No IPA link: the two dylibs only"
+          fi
+
+      - name: Checkout source repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          path: source
+          fetch-depth: 1
+          lfs: false
+
+      - name: Resolve build root
+        run: |
+          if [ -d "source/ios_dylibs" ]; then
+            echo "BUILD_ROOT=source/ios_dylibs" >> "$GITHUB_ENV"
+          elif [ -d "source" ]; then
+            echo "::error::ios_dylibs directory not found in $SOURCE_REPO@$SOURCE_BRANCH"
+            echo "Repository root contents:"
+            ls -la source
+            exit 1
+          else
+            echo "::error::Source checkout folder is missing"
+            exit 1
+          fi
+
+      - name: Select Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XCODE_PATH" ]; then
+            echo "No Xcode found!"
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_PATH"
+          echo "Using: $(xcodebuild -version)"
+          echo "SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Build BGEnabler dylibs
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: |
+          chmod +x scripts/ci-build-bgenabler.sh scripts/build.sh
+          ./scripts/ci-build-bgenabler.sh
+          test -f build/BGEnabler.dylib
+          test -f build/BGEnabler-Always.dylib
+          ls -lh build/BGEnabler.dylib build/BGEnabler-Always.dylib
+
+      - name: Fetch the app's IPA
+        if: env.HAVE_IPA == '1'
+        run: |
+          # Quiet on purpose: curl's own messages name the link's host.
+          RESULT=0
+          curl -fsSL --retry 2 --max-time 1500 -o input.ipa "$(cat "$RUNNER_TEMP/ipa_url")" 2> /dev/null || RESULT=$?
+          rm -f "$RUNNER_TEMP/ipa_url"
+          if [ "$RESULT" != "0" ]; then
+            echo "::error::The IPA could not be downloaded from the link (curl exit code $RESULT: 22 the server refused it, 6 unknown host, 28 too slow). It must be a direct download link."
+            exit 1
+          fi
+          python3 - << 'PYEOF'
+          import os, plistlib, re, zipfile
+          try:
+              with zipfile.ZipFile("input.ipa") as ipa:
+                  plists = [n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+                  if len(plists) != 1:
+                      raise SystemExit("::error::The link did not give an app's IPA (expected one Payload/*.app/Info.plist).")
+                  info = plistlib.loads(ipa.read(plists[0]))
+          except zipfile.BadZipFile:
+              raise SystemExit("::error::The link did not give an IPA (the file is not a zip archive). It must be a direct download link.")
+          # The app's names stay out of the log: hidden here, in case a tool prints one later.
+          for key in ("CFBundleDisplayName", "CFBundleName", "CFBundleExecutable", "CFBundleIdentifier"):
+              value = str(info.get(key) or "")
+              if len(value) >= 4 and "\n" not in value:
+                  print(f"::add-mask::{value}")
+          name = info.get("CFBundleDisplayName") or info.get("CFBundleName") or info.get("CFBundleExecutable") or "App"
+          safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(name)).strip("-.") or "App"
+          if len(safe) >= 4:
+              print(f"::add-mask::{safe}")
+          modes = info.get("UIBackgroundModes") or []
+          size = os.path.getsize("input.ipa") / 1048576
+          print(f"The IPA is {size:.1f} MB; background modes it came with: {', '.join(map(str, modes)) if modes else 'none'}")
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "ipa_asset"), "w", encoding="utf-8") as out:
+              out.write(f"{safe}-BGEnabler.ipa")
+          PYEOF
+
+      - name: Put BGEnabler and the audio background mode into the IPA
+        if: env.HAVE_IPA == '1'
+        run: |
+          python3 "$BUILD_ROOT/scripts/enable_background_audio.py" input.ipa prepared.ipa
+          brew install ldid
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          cyan -i prepared.ipa -o output.ipa -f "$BUILD_ROOT/build/$INJECT_PRODUCT.dylib" -s
+          test -f output.ipa
+          unzip -l output.ipa | grep "$INJECT_PRODUCT.dylib" > /dev/null || { echo "::error::$INJECT_PRODUCT.dylib is missing from the IPA"; exit 1; }
+          python3 - << 'PYEOF'
+          import plistlib, re, zipfile
+          with zipfile.ZipFile("output.ipa") as ipa:
+              plists = [n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+              if len(plists) != 1:
+                  raise SystemExit("::error::The IPA lost its Info.plist")
+              modes = plistlib.loads(ipa.read(plists[0])).get("UIBackgroundModes") or []
+          if "audio" not in modes:
+              raise SystemExit("::error::The audio background mode is missing from the IPA")
+          print(f"Background modes now: {', '.join(map(str, modes))}")
+          PYEOF
+          rm -f input.ipa prepared.ipa
+          echo "The IPA is ready ($(du -h output.ipa | cut -f1))"
+
+      - name: Create release in source repository
+        # With gh, as the production workflow does: it sends a large file (an IPA) in a stream.
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+        run: |
+          TAG="bgenabler-dylib-$(date +%Y%m%d-%H%M%S)"
+
+          # The release of the run before goes (as the other dylib workflows do).
+          gh release list --repo "$SOURCE_REPO" --limit 200 --json tagName --jq '.[].tagName' \
+            | grep '^bgenabler-dylib-' | while read -r OLD; do
+                gh release delete "$OLD" --repo "$SOURCE_REPO" --yes --cleanup-tag || true
+              done
+
+          BODY="**BGEnabler.dylib** keeps an app working after you leave it (a download goes on), and lets it rest once it has been idle for 5 minutes."
+          BODY="$BODY"$'\n'"**BGEnabler-Always.dylib** never lets the app go while it is in the background (it uses more battery)."
+          BODY="$BODY"$'\n\n'"Inject one of them when you sign the app (Feather: Signing > Tweaks). The app must allow background audio; Feather does. For any other app, run this workflow with the app's IPA link and install the IPA it puts here."
+          if [ "$HAVE_IPA" = "1" ]; then
+            IPA_ASSET="$(cat "$RUNNER_TEMP/ipa_asset")"
+            BODY="$BODY"$'\n\n'"**${IPA_ASSET}**: the app from the link, with ${INJECT_PRODUCT}.dylib inside and background audio allowed. Sign and install it as usual."
+          fi
+          BODY="$BODY"$'\n\n'"Built from $(git -C source rev-parse --short HEAD)."
+
+          # Nothing gh prints is kept: the notes and the IPA's file name carry the app's name.
+          if ! gh release create "$TAG" "$BUILD_ROOT/build/BGEnabler.dylib" "$BUILD_ROOT/build/BGEnabler-Always.dylib" \
+              --repo "$SOURCE_REPO" --title "BGEnabler.dylib" --notes "$BODY" > /dev/null 2> "$RUNNER_TEMP/release.err"; then
+            echo "::error::The release could not be created in $SOURCE_REPO ($(head -1 "$RUNNER_TEMP/release.err" | cut -c1-160)). In a runner repository the secret SOURCE_REPO_PAT must be able to write to $SOURCE_REPO."
+            exit 1
+          fi
+          if [ "$HAVE_IPA" = "1" ]; then
+            mkdir -p "$RUNNER_TEMP/ipa"
+            mv output.ipa "$RUNNER_TEMP/ipa/$IPA_ASSET"
+            if ! gh release upload "$TAG" "$RUNNER_TEMP/ipa/$IPA_ASSET" --repo "$SOURCE_REPO" > /dev/null 2>&1; then
+              echo "::error::The IPA could not be uploaded to the release (the dylibs are there)"
+              exit 1
+            fi
+          fi
+
+          {
+            echo "### BGEnabler"
+            echo ""
+            echo "Release \`$TAG\` in \`$SOURCE_REPO\`:"
+            echo ""
+            echo "- \`BGEnabler.dylib\`: the app rests once it has been idle for 5 minutes"
+            echo "- \`BGEnabler-Always.dylib\`: the app is never let go"
+            if [ "$HAVE_IPA" = "1" ]; then
+              echo "- the app's IPA with \`$INJECT_PRODUCT.dylib\` inside and background audio allowed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Released $TAG in $SOURCE_REPO"

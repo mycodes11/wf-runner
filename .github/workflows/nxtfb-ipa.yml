@@ -5,6 +5,14 @@ name: Build NXTFB production IPA
 # release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
 # (FB_PRODUCTION build of the same files).
 #
+# Where it runs: in the repository that holds the sources, or in a separate
+# runner repository that holds only this file (as the test dylib workflows do).
+# The sources are always checked out from `source_repo` @ `branch`, with the
+# secret SOURCE_REPO_PAT where the built-in token cannot read that repository;
+# the Facebook IPA is read from that repository's releases, and the released
+# version is recorded there. Publishing needs NXTWIZARD_RELEASES_TOKEN in the
+# repository the run is started in.
+#
 # Manual only: a production release is a deliberate act with its own version
 # number. Run it from the Actions tab (or `gh workflow run nxtfb-ipa.yml`, with
 # `-f version=1.2.3` to name the version). Pushes, test dylib builds and a new
@@ -49,6 +57,16 @@ on:
         required: false
         default: "com.facebook.Facebook"
         type: string
+      source_repo:
+        description: "Source repo containing ios_dylibs (owner/repo)"
+        required: false
+        default: "supulvinod/pro-nxt"
+        type: string
+      branch:
+        description: "Source branch"
+        required: false
+        default: "main"
+        type: string
 
 permissions:
   contents: write
@@ -63,19 +81,52 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      GH_TOKEN: ${{ github.token }}
+      # Reads the source repository's releases (the Facebook IPA) and records the version there.
+      GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
       IPA_TAG: ${{ inputs.ipa_tag || 'fbn-ipa-latest' }}
       DISPLAY_NAME: ${{ inputs.display_name || 'Facebook' }}
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.facebook.Facebook' }}
       RELEASE_VERSION_INPUT: ${{ inputs.version }}
     steps:
-      - name: Checkout
+      - name: Resolve source target
+        # Build log 2026-12-04: the job ran in a runner repository that holds only this
+        # file, checked that repository out, and found no ios_dylibs to build.
+        env:
+          PUBLISH_TOKEN_SET: ${{ secrets.NXTWIZARD_RELEASES_TOKEN != '' }}
+          SOURCE_REPO_INPUT: ${{ inputs.source_repo }}
+          SOURCE_BRANCH_INPUT: ${{ inputs.branch }}
+        run: |
+          # The value alone: without quotes, spaces, or a comment handed over with it.
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t"; }
+          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
+          echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
+          echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
+          echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH (run in $GITHUB_REPOSITORY)"
+          if [ "$PUBLISH_TOKEN_SET" != "true" ]; then
+            echo "::warning::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY: the IPA will be built but cannot be published. Add it under Settings > Secrets and variables > Actions of $GITHUB_REPOSITORY."
+          fi
+
+      - name: Checkout source repository
+        # Into the workspace root: every later step finds ios_dylibs/ where it always was.
         uses: actions/checkout@v4
         with:
-          # Builds the commit of the branch the run was started from.
-          ref: ${{ github.sha }}
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           fetch-depth: 1
           lfs: false
+
+      - name: Check sources
+        run: |
+          if [ ! -d ios_dylibs/scripts ]; then
+            echo "::error::ios_dylibs was not found in $SOURCE_REPO@$SOURCE_BRANCH. Repository root:"
+            ls -la
+            exit 1
+          fi
+          echo "Building $SOURCE_REPO@$(git log -1 --format='%h %s')"
 
       - name: Check release version
         # Without a version (empty, or the pre-filled number left as it is) the
@@ -166,14 +217,14 @@ jobs:
 
       - name: Fetch Facebook IPA
         run: |
-          ASSET=$(gh release view "$IPA_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+          ASSET=$(gh release view "$IPA_TAG" --repo "$SOURCE_REPO" --json assets \
             --jq '[.assets[].name | select(endswith(".ipa"))][0] // empty' || true)
           if [ -z "$ASSET" ]; then
-            echo "::error::Release '$IPA_TAG' has no .ipa asset. Upload the decrypted Facebook IPA to that release."
+            echo "::error::Release '$IPA_TAG' of $SOURCE_REPO has no .ipa asset that this run can read. Upload the decrypted Facebook IPA to that release; in a runner repository the secret SOURCE_REPO_PAT must be able to read $SOURCE_REPO."
             exit 1
           fi
           echo "Downloading $ASSET from $IPA_TAG"
-          gh release download "$IPA_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --output facebook.ipa --clobber
+          gh release download "$IPA_TAG" --repo "$SOURCE_REPO" --pattern "$ASSET" --output facebook.ipa --clobber
           python3 - << 'PYEOF'
           import os, plistlib, re, zipfile
           with zipfile.ZipFile("facebook.ipa") as ipa:
@@ -251,7 +302,9 @@ jobs:
               except Exception as error:
                   print(f"::warning::Could not read entitlements: {error}")
           version = os.environ["FB_VERSION"]
-          lines = [l.strip().lstrip("-").strip() for l in os.environ.get("WHATS_NEW", "").splitlines() if l.strip()]
+          # A field handed over as a pair of quotes with nothing in it is an empty field.
+          lines = [l.strip().strip("\"'").lstrip("-").strip() for l in os.environ.get("WHATS_NEW", "").splitlines()]
+          lines = [l for l in lines if l]
           if not lines:
               lines = [f"Based on Facebook {version}", "Latest EasyFB, PiPFB and NotiFB built in"]
           meta = {
@@ -276,7 +329,7 @@ jobs:
           GH_TOKEN: ${{ secrets.NXTWIZARD_RELEASES_TOKEN }}
           RELEASE_REPO: nxtwizard/nxtfb
         run: |
-          if [ -z "$GH_TOKEN" ]; then echo "::error::NXTWIZARD_RELEASES_TOKEN secret is not set."; exit 1; fi
+          if [ -z "$GH_TOKEN" ]; then echo "::error::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions): $IPA_OUT was built but cannot be published."; exit 1; fi
           TAG="nxtfb-ipa-$(date +%Y%m%d-%H%M%S)"
           gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName --jq '.[].tagName' \
             | grep '^nxtfb-ipa-' | while read -r OLD; do
@@ -294,7 +347,7 @@ jobs:
         continue-on-error: true
         env:
           WORKFLOW_UPDATE_TOKEN: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
-          BRANCH: ${{ github.ref_name }}
+          BRANCH: ${{ env.SOURCE_BRANCH }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -322,14 +375,14 @@ jobs:
           if [ -n "$WORKFLOW_UPDATE_TOKEN" ]; then
             # A token allowed to change workflow files: version file + the form's pre-filled number.
             git config --unset-all http.https://github.com/.extraheader || true
-            git remote set-url origin "https://x-access-token:${WORKFLOW_UPDATE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git remote set-url origin "https://x-access-token:${WORKFLOW_UPDATE_TOKEN}@github.com/${SOURCE_REPO}.git"
             if record with-form || record with-form; then
               echo "Recorded ${APP_VERSION}; the version field now shows it."
               exit 0
             fi
             echo "::warning::Could not update the version field with WORKFLOW_UPDATE_TOKEN; recording the version file only."
             git reset -q --hard
-            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${SOURCE_REPO}.git"
           fi
           if record file-only || record file-only; then
             echo "Recorded ${APP_VERSION} in ios_dylibs/PRODUCTION_VERSION."

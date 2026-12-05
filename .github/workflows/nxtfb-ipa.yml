@@ -13,6 +13,11 @@ name: Build NXTFB production IPA
 # version is recorded there. Publishing needs NXTWIZARD_RELEASES_TOKEN in the
 # repository the run is started in.
 #
+# TestFlight (optional, internal testers): when the secret ASC_KEY_P8 is set in the
+# repository the run is started in, the released IPA is also signed for App Store
+# Connect and uploaded (ios_dylibs/scripts/testflight-upload.sh, which names the
+# six secrets it needs). A failed upload does not fail the release.
+#
 # Manual only: a production release is a deliberate act with its own version
 # number. Run it from the Actions tab (or `gh workflow run nxtfb-ipa.yml`, with
 # `-f version=1.2.3` to name the version). Pushes, test dylib builds and a new
@@ -89,6 +94,7 @@ jobs:
       DISPLAY_NAME: ${{ inputs.display_name || 'Facebook' }}
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.facebook.Facebook' }}
       RELEASE_VERSION_INPUT: ${{ inputs.version }}
+      TESTFLIGHT_KEY_SET: ${{ secrets.ASC_KEY_P8 != '' }}
     steps:
       - name: Resolve source target
         # Build log 2026-12-04: the job ran in a runner repository that holds only this
@@ -376,6 +382,19 @@ jobs:
           else
             echo "::warning::Released ${APP_VERSION}, but ios_dylibs/PRODUCTION_VERSION could not be updated. Set it to ${APP_VERSION} by hand."
           fi
+
+      - name: Upload to TestFlight
+        # Only with the TestFlight secrets; the release above stands whatever happens here.
+        if: env.TESTFLIGHT_KEY_SET == 'true'
+        continue-on-error: true
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          DIST_CERT_P12: ${{ secrets.DIST_CERT_P12 }}
+          DIST_CERT_PASSWORD: ${{ secrets.DIST_CERT_PASSWORD }}
+          DIST_PROFILE: ${{ secrets.DIST_PROFILE }}
+        run: bash ios_dylibs/scripts/testflight-upload.sh "$IPA_OUT"
 
       - name: Summary
         if: always()

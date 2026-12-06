@@ -1,7 +1,7 @@
 name: Build NXTFB production IPA
 
-# Production: one NXTFB.framework (EasyFB + PiPFB + NotiFB, logging and Safe Mode
-# compiled out; Frameworks/NXTFB.framework in the app, no loose dylib) injected into the Facebook IPA attached to the `fbn-ipa-latest`
+# Production: NXTFB as one framework named FBUsedFramework.framework (EasyFB + PiPFB + NotiFB, logging and Safe Mode
+# compiled out; Frameworks/FBUsedFramework.framework in the app, no loose dylib) injected into the Facebook IPA attached to the `fbn-ipa-latest`
 # release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
 # (FB_PRODUCTION build of the same files).
 #
@@ -196,18 +196,18 @@ jobs:
           sudo xcode-select -s "$XCODE_PATH"
           echo "Using: $(xcodebuild -version)"
 
-      - name: Build NXTFB.framework
+      - name: Build FBUsedFramework.framework
         working-directory: ios_dylibs
         run: |
           chmod +x scripts/ci-build-nxtfb.sh scripts/build.sh
           # The release version is compiled in and shown in Help & Support as "EasyFB version".
           NXTFB_RELEASE_VERSION="$APP_VERSION" ./scripts/ci-build-nxtfb.sh
-          strings -n 3 build/NXTFB.framework/NXTFB > "$RUNNER_TEMP/nxtfb-strings.txt"
-          grep -Fxq "$APP_VERSION" "$RUNNER_TEMP/nxtfb-strings.txt" || { echo "::error::Release version $APP_VERSION is not in NXTFB.dylib"; exit 1; }
-          test -f build/NXTFB.framework/NXTFB && test -f build/NXTFB.framework/Info.plist
-          otool -D build/NXTFB.framework/NXTFB | grep -Fq '@rpath/NXTFB.framework/NXTFB' || { echo "::error::NXTFB.framework/NXTFB does not carry the install name @rpath/NXTFB.framework/NXTFB"; exit 1; }
-          (cd build && rm -f NXTFB.framework.zip && zip -qry NXTFB.framework.zip NXTFB.framework)
-          ls -lh build/NXTFB.framework.zip
+          strings -n 3 build/FBUsedFramework.framework/FBUsedFramework > "$RUNNER_TEMP/nxtfb-strings.txt"
+          grep -Fxq "$APP_VERSION" "$RUNNER_TEMP/nxtfb-strings.txt" || { echo "::error::Release version $APP_VERSION is not in FBUsedFramework"; exit 1; }
+          test -f build/FBUsedFramework.framework/FBUsedFramework && test -f build/FBUsedFramework.framework/Info.plist
+          otool -D build/FBUsedFramework.framework/FBUsedFramework | grep -Fq '@rpath/FBUsedFramework.framework/FBUsedFramework' || { echo "::error::FBUsedFramework.framework/FBUsedFramework does not carry the install name @rpath/FBUsedFramework.framework/FBUsedFramework"; exit 1; }
+          (cd build && rm -f FBUsedFramework.framework.zip && zip -qry FBUsedFramework.framework.zip FBUsedFramework.framework)
+          ls -lh build/FBUsedFramework.framework.zip
 
       - name: Fetch Facebook IPA
         run: |
@@ -244,20 +244,21 @@ jobs:
           brew install ldid
           pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
 
-      - name: Inject NXTFB.framework
+      - name: Inject FBUsedFramework.framework
         run: |
           OUT="Easyfb-${APP_VERSION}.ipa"
           cyan -i prepared.ipa \
                -o "$OUT" \
-               -uwef ios_dylibs/build/NXTFB.framework \
+               -uwef ios_dylibs/build/FBUsedFramework.framework \
                -n "$DISPLAY_NAME" \
                -b "$BUNDLE_ID" \
                -s
           test -f "$OUT"
-          for FILE in NXTFB Info.plist; do
-            unzip -l "$OUT" | grep -q "Frameworks/NXTFB.framework/$FILE\$" || { echo "::error::NXTFB.framework/$FILE missing from $OUT"; exit 1; }
+          for FILE in FBUsedFramework Info.plist; do
+            unzip -l "$OUT" | grep -q "Frameworks/FBUsedFramework.framework/$FILE\$" || { echo "::error::FBUsedFramework.framework/$FILE missing from $OUT"; exit 1; }
           done
-          if unzip -l "$OUT" | grep -q 'NXTFB\.dylib'; then echo "::error::$OUT still carries a loose NXTFB.dylib"; exit 1; fi
+          # Nothing in the app keeps the old name NXTFB (as a loose dylib or as a framework).
+          if unzip -l "$OUT" | grep -q 'NXTFB'; then echo "::error::$OUT still carries a file named NXTFB"; unzip -l "$OUT" | grep 'NXTFB'; exit 1; fi
           # The app's executable must load the framework (a framework that is only copied in does nothing).
           python3 - "$OUT" "$RUNNER_TEMP/app-executable" << 'PYEOF'
           import plistlib, re, sys, zipfile
@@ -266,8 +267,8 @@ jobs:
               binary = name.rsplit("/", 1)[0] + "/" + plistlib.loads(ipa.read(name))["CFBundleExecutable"]
               open(sys.argv[2], "wb").write(ipa.read(binary))
           PYEOF
-          otool -L "$RUNNER_TEMP/app-executable" | grep -F '@rpath/NXTFB.framework/NXTFB' \
-            || { echo "::error::The app's executable does not load @rpath/NXTFB.framework/NXTFB"; otool -L "$RUNNER_TEMP/app-executable" | tail -5; exit 1; }
+          otool -L "$RUNNER_TEMP/app-executable" | grep -F '@rpath/FBUsedFramework.framework/FBUsedFramework' \
+            || { echo "::error::The app's executable does not load @rpath/FBUsedFramework.framework/FBUsedFramework"; otool -L "$RUNNER_TEMP/app-executable" | tail -5; exit 1; }
           # Download Live Activity (Dynamic Island); added after cyan so extension stripping can't drop it.
           python3 ios_dylibs/scripts/add_live_activity.py "$OUT" "$OUT" ios_dylibs/build/EasyfbLiveActivity.appex
           unzip -l "$OUT" | grep -q 'PlugIns/EasyfbLiveActivity.appex/EasyfbLiveActivity$' || { echo "::error::EasyfbLiveActivity.appex missing from $OUT"; exit 1; }
@@ -342,10 +343,10 @@ jobs:
             | grep '^nxtfb-ipa-' | while read -r OLD; do
                 gh release delete "$OLD" --repo "$RELEASE_REPO" --yes --cleanup-tag || true
               done
-          gh release create "$TAG" "$IPA_OUT" "$META_OUT" ios_dylibs/build/NXTFB.framework.zip \
+          gh release create "$TAG" "$IPA_OUT" "$META_OUT" ios_dylibs/build/FBUsedFramework.framework.zip \
             --repo "$RELEASE_REPO" \
             --title "Easyfb ${APP_VERSION}" \
-            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with NXTFB.framework (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. Sign before installing."
+            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with FBUsedFramework.framework (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. Sign before installing."
           echo "Published $TAG as Easyfb ${APP_VERSION} (Facebook ${FB_VERSION})"
 
       - name: Record release version

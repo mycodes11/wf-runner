@@ -13,10 +13,14 @@ name: Build NXTFB production IPA
 # version is recorded there. Publishing needs NXTWIZARD_RELEASES_TOKEN in the
 # repository the run is started in.
 #
-# TestFlight (optional, internal testers): when the secret ASC_KEY_P8 is set in the
-# repository the run is started in, the released IPA is also signed for App Store
-# Connect and uploaded (ios_dylibs/scripts/testflight-upload.sh, which names the
-# six secrets it needs). A failed upload does not fail the release.
+# TestFlight (internal testers): off unless the run asks for it. Tick "testflight"
+# when starting the run (or set the field to true; -f testflight=true) and, with the
+# secret ASC_KEY_P8 set in the repository the run is started in, the released IPA is
+# also signed for App Store Connect and uploaded (ios_dylibs/scripts/testflight-upload.sh,
+# which names the six secrets it needs). Once Apple has accepted the upload, every older
+# build of the app in TestFlight is expired, so testers only ever see the newest one
+# (an expired build can no longer be installed; App Store Connect has no way to delete
+# one). A failed upload does not fail the release, and leaves the older builds as they are.
 #
 # Manual only: a production release is a deliberate act with its own version
 # number. Run it from the Actions tab (or `gh workflow run nxtfb-ipa.yml`, with
@@ -45,10 +49,15 @@ on:
         default: "1.0.0"   # current-production-version (rewritten by the release job)
         type: string
       whats_new:
-        description: "What's New lines for the repo source (one per line; blank uses the default)"
+        description: "What's New lines for the repo source (one per line; blank: Bug fixes and performance improvements.)"
         required: false
         default: ""
         type: string
+      testflight:
+        description: "Also upload this release to TestFlight (true to upload). Off unless chosen; older TestFlight builds are then expired."
+        required: false
+        default: false
+        type: boolean
       ipa_tag:
         description: "Release tag holding the decrypted Facebook IPA"
         required: false
@@ -94,6 +103,7 @@ jobs:
       DISPLAY_NAME: ${{ inputs.display_name || 'Facebook' }}
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.facebook.Facebook' }}
       RELEASE_VERSION_INPUT: ${{ inputs.version }}
+      TESTFLIGHT_INPUT: ${{ inputs.testflight }}
       TESTFLIGHT_KEY_SET: ${{ secrets.ASC_KEY_P8 != '' }}
     steps:
       - name: Resolve source target
@@ -115,6 +125,22 @@ jobs:
           echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH (run in $GITHUB_REPOSITORY)"
           if [ "$PUBLISH_TOKEN_SET" != "true" ]; then
             echo "::warning::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY: the IPA will be built but cannot be published. Add it under Settings > Secrets and variables > Actions of $GITHUB_REPOSITORY."
+          fi
+          # TestFlight only when this run asks for it (user request 2026-12-06: off by default). The field may arrive
+          # as the raw rest of its default line, so only an explicit yes counts.
+          case "$(clean "$TESTFLIGHT_INPUT" | tr '[:upper:]' '[:lower:]')" in
+            true|yes|y|1|on) TESTFLIGHT_CHOSEN=true ;;
+            *) TESTFLIGHT_CHOSEN=false ;;
+          esac
+          if [ "$TESTFLIGHT_CHOSEN" != "true" ]; then
+            echo "TESTFLIGHT=false" >> "$GITHUB_ENV"
+            echo "TestFlight: off for this run (choose \"testflight\" when starting the run to upload)"
+          elif [ "$TESTFLIGHT_KEY_SET" != "true" ]; then
+            echo "TESTFLIGHT=false" >> "$GITHUB_ENV"
+            echo "::warning::TestFlight was chosen, but the secret ASC_KEY_P8 is not set in $GITHUB_REPOSITORY: the release will not be uploaded to TestFlight."
+          else
+            echo "TESTFLIGHT=true" >> "$GITHUB_ENV"
+            echo "TestFlight: this release will also be uploaded, and older TestFlight builds expired"
           fi
 
       - name: Checkout source repository
@@ -234,10 +260,13 @@ jobs:
           PYEOF
           ls -lh facebook.ipa
 
-      - name: Prepare IPA (launcher icons, background audio + location)
+      - name: Prepare IPA (launcher icons, Emerald app icon, background audio + location)
         run: |
           python3 ios_dylibs/scripts/add_app_icons.py facebook.ipa facebook.ipa
           python3 ios_dylibs/scripts/enable_background_audio.py facebook.ipa prepared.ipa --mode location
+          # Easyfb's Emerald becomes the app's own icon (user request 2026-12-06), as the repo and TestFlight show it;
+          # checked with Apple's assetutil, else the IPA keeps Facebook's icon (a warning, never a failed build).
+          python3 ios_dylibs/scripts/emerald_icon.py ipa prepared.ipa prepared.ipa ios_dylibs/assets/app_icons
 
       - name: Install cyan (pyzule-rw)
         run: |
@@ -314,7 +343,9 @@ jobs:
           lines = [l.strip().strip("\"'").lstrip("-").strip() for l in os.environ.get("WHATS_NEW", "").splitlines()]
           lines = [l for l in lines if l]
           if not lines:
-              lines = [f"Based on Facebook {version}", "Latest EasyFB, PiPFB and NotiFB built in"]
+              # Nothing typed for this run: the repo's default line (user request 2026-12-06; it no longer names
+              # Facebook's version or the tweaks). licensing/functions/repo.mjs falls back to the same line.
+              lines = ["Bug fixes and performance improvements."]
           meta = {
               "version": os.environ["APP_VERSION"],
               "facebookVersion": version,
@@ -400,8 +431,10 @@ jobs:
           fi
 
       - name: Upload to TestFlight
-        # Only with the TestFlight secrets; the release above stands whatever happens here.
-        if: env.TESTFLIGHT_KEY_SET == 'true'
+        # Only when this run chose it and the TestFlight secrets are set ("Resolve source target"); the release
+        # above stands whatever happens here. Older builds are expired once Apple has accepted this one.
+        id: testflight
+        if: env.TESTFLIGHT == 'true'
         continue-on-error: true
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -414,9 +447,18 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          TESTFLIGHT_OUTCOME: ${{ steps.testflight.outcome }}
         run: |
+          case "${TESTFLIGHT:-false}:${TESTFLIGHT_OUTCOME:-}" in
+            true:success) TESTFLIGHT_LINE="uploaded; older builds expired: ${TESTFLIGHT_EXPIRED:-not checked}" ;;
+            true:failure) TESTFLIGHT_LINE="upload failed (see the step's log); older builds left as they were" ;;
+            true:*) TESTFLIGHT_LINE="not reached" ;;
+            *) TESTFLIGHT_LINE="off for this run" ;;
+          esac
           {
             echo "### Easyfb ${APP_VERSION:-?}"
             echo "- Previous release: ${PREVIOUS_VERSION:-none}"
             echo "- Facebook: ${FB_VERSION:-?} (${FB_BUILD:-?})"
+            echo "- TestFlight: $TESTFLIGHT_LINE"
           } >> "$GITHUB_STEP_SUMMARY"

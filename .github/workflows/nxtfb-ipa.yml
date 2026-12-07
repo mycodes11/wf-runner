@@ -316,10 +316,11 @@ jobs:
           # Move asignpatch.dylib inside FBUsedFramework.framework (user request 2026-12-07: no loose dylib),
           # retargeting the app executable's load command. Signatures are redone when the IPA is installed.
           python3 ios_dylibs/scripts/embed_asignpatch.py "$OUT" "$OUT"
-          unzip -l "$OUT" | grep -q 'Frameworks/FBUsedFramework.framework/asignpatch.dylib$' \
-            || { echo "::error::asignpatch.dylib was not moved into FBUsedFramework.framework"; exit 1; }
-          if unzip -l "$OUT" | grep -q 'Frameworks/asignpatch.dylib$'; then echo "::error::a loose Frameworks/asignpatch.dylib is still present in $OUT"; exit 1; fi
-          # Re-read the (now edited) app executable and confirm it loads asignpatch from inside the framework.
+          # The renamed dylib sits inside the framework; nothing loose remains under either name.
+          unzip -l "$OUT" | grep -q 'Frameworks/FBUsedFramework.framework/slfix.dylib$' \
+            || { echo "::error::slfix.dylib is not inside FBUsedFramework.framework"; exit 1; }
+          if unzip -l "$OUT" | grep -qE 'Frameworks/(asignpatch|slfix)\.dylib$'; then echo "::error::a loose signing-patch dylib is still present in $OUT"; unzip -l "$OUT" | grep -E 'Frameworks/(asignpatch|slfix)\.dylib$'; exit 1; fi
+          # The app executable loads only the framework now, not the patch dylib.
           python3 - "$OUT" "$RUNNER_TEMP/app-executable" << 'PYEOF'
           import plistlib, re, sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as ipa:
@@ -327,9 +328,13 @@ jobs:
               binary = name.rsplit("/", 1)[0] + "/" + plistlib.loads(ipa.read(name))["CFBundleExecutable"]
               open(sys.argv[2], "wb").write(ipa.read(binary))
           PYEOF
-          otool -L "$RUNNER_TEMP/app-executable" | grep -Fq '@rpath/FBUsedFramework.framework/asignpatch.dylib' \
-            || { echo "::error::the app executable does not load asignpatch.dylib from inside the framework"; otool -L "$RUNNER_TEMP/app-executable" | tail -8; exit 1; }
-          echo "asignpatch.dylib embedded in FBUsedFramework.framework and loaded from there."
+          if otool -L "$RUNNER_TEMP/app-executable" | grep -Eq 'asignpatch\.dylib|slfix\.dylib'; then echo "::error::the app executable still loads the patch dylib directly"; otool -L "$RUNNER_TEMP/app-executable" | grep -E 'asignpatch|slfix'; exit 1; fi
+          # FBUsedFramework pulls slfix.dylib in from beside itself.
+          rm -rf "$RUNNER_TEMP/fw" && unzip -o -q "$OUT" "Payload/*.app/Frameworks/FBUsedFramework.framework/FBUsedFramework" -d "$RUNNER_TEMP/fw"
+          FWBIN=$(find "$RUNNER_TEMP/fw" -name FBUsedFramework -type f | head -1)
+          otool -L "$FWBIN" | grep -Fq '@loader_path/slfix.dylib' \
+            || { echo "::error::FBUsedFramework does not load @loader_path/slfix.dylib"; otool -L "$FWBIN" | tail -8; exit 1; }
+          echo "slfix.dylib embedded inside FBUsedFramework.framework; app loads only the framework."
           echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
           ls -lh "$OUT"
 

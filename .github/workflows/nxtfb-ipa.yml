@@ -298,6 +298,13 @@ jobs:
           PYEOF
           otool -L "$RUNNER_TEMP/app-executable" | grep -F '@rpath/FBUsedFramework.framework/FBUsedFramework' \
             || { echo "::error::The app's executable does not load @rpath/FBUsedFramework.framework/FBUsedFramework"; otool -L "$RUNNER_TEMP/app-executable" | tail -5; exit 1; }
+          # asignpatch.dylib: the signing-compatibility dependency the base IPA ships. On a re-signed
+          # install it is what lets Facebook connect and log in (device report 2026-12-07: without it the
+          # app reaches the login screen and fails with TigonLigerErrorDomain readEOF; the built-in
+          # FBSideloadFix.h does not replace it and stands down when it is present). cyan -e removes only
+          # PlugIns/extensions, so the base's loose Frameworks/asignpatch.dylib must still be here now.
+          unzip -l "$OUT" | grep -q 'Frameworks/asignpatch.dylib$' \
+            || { echo "::error::asignpatch.dylib missing from $OUT — a re-signed install would not connect. The base IPA ($IPA_TAG) must carry Frameworks/asignpatch.dylib."; exit 1; }
           # Download Live Activity (Dynamic Island); added after cyan so extension stripping can't drop it.
           python3 ios_dylibs/scripts/add_live_activity.py "$OUT" "$OUT" ios_dylibs/build/EasyfbLiveActivity.appex
           unzip -l "$OUT" | grep -q 'PlugIns/EasyfbLiveActivity.appex/EasyfbLiveActivity$' || { echo "::error::EasyfbLiveActivity.appex missing from $OUT"; exit 1; }
@@ -306,6 +313,23 @@ jobs:
           for FILE in EasyfbSafari manifest.json config.js content.js; do
             unzip -l "$OUT" | grep -q "PlugIns/EasyfbSafari.appex/$FILE\$" || { echo "::error::EasyfbSafari.appex/$FILE missing from $OUT"; exit 1; }
           done
+          # Move asignpatch.dylib inside FBUsedFramework.framework (user request 2026-12-07: no loose dylib),
+          # retargeting the app executable's load command. Signatures are redone when the IPA is installed.
+          python3 ios_dylibs/scripts/embed_asignpatch.py "$OUT" "$OUT"
+          unzip -l "$OUT" | grep -q 'Frameworks/FBUsedFramework.framework/asignpatch.dylib$' \
+            || { echo "::error::asignpatch.dylib was not moved into FBUsedFramework.framework"; exit 1; }
+          if unzip -l "$OUT" | grep -q 'Frameworks/asignpatch.dylib$'; then echo "::error::a loose Frameworks/asignpatch.dylib is still present in $OUT"; exit 1; fi
+          # Re-read the (now edited) app executable and confirm it loads asignpatch from inside the framework.
+          python3 - "$OUT" "$RUNNER_TEMP/app-executable" << 'PYEOF'
+          import plistlib, re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as ipa:
+              name = next(n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              binary = name.rsplit("/", 1)[0] + "/" + plistlib.loads(ipa.read(name))["CFBundleExecutable"]
+              open(sys.argv[2], "wb").write(ipa.read(binary))
+          PYEOF
+          otool -L "$RUNNER_TEMP/app-executable" | grep -Fq '@rpath/FBUsedFramework.framework/asignpatch.dylib' \
+            || { echo "::error::the app executable does not load asignpatch.dylib from inside the framework"; otool -L "$RUNNER_TEMP/app-executable" | tail -8; exit 1; }
+          echo "asignpatch.dylib embedded in FBUsedFramework.framework and loaded from there."
           echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
           ls -lh "$OUT"
 

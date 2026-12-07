@@ -313,28 +313,25 @@ jobs:
           for FILE in EasyfbSafari manifest.json config.js content.js; do
             unzip -l "$OUT" | grep -q "PlugIns/EasyfbSafari.appex/$FILE\$" || { echo "::error::EasyfbSafari.appex/$FILE missing from $OUT"; exit 1; }
           done
-          # Move asignpatch.dylib inside FBUsedFramework.framework (user request 2026-12-07: no loose dylib),
-          # retargeting the app executable's load command. Signatures are redone when the IPA is installed.
-          python3 ios_dylibs/scripts/embed_asignpatch.py "$OUT" "$OUT"
-          # The renamed dylib sits inside the framework; nothing loose remains under either name.
+          # Relink so the app executable's dylib list looks stock (user request 2026-12-07):
+          #   app        loads only Facebook's own frameworks (FBShared, libavcodec, libavutil)
+          #   FBShared   loads FBUsedFramework; FBUsedFramework loads slfix.dylib (asignpatch, renamed)
+          # Pure Mach-O load-command edits; signatures are redone when the IPA is installed.
+          python3 ios_dylibs/scripts/relink_dylibs.py "$OUT" "$OUT"
           unzip -l "$OUT" | grep -q 'Frameworks/FBUsedFramework.framework/slfix.dylib$' \
             || { echo "::error::slfix.dylib is not inside FBUsedFramework.framework"; exit 1; }
-          if unzip -l "$OUT" | grep -qE 'Frameworks/(asignpatch|slfix)\.dylib$'; then echo "::error::a loose signing-patch dylib is still present in $OUT"; unzip -l "$OUT" | grep -E 'Frameworks/(asignpatch|slfix)\.dylib$'; exit 1; fi
-          # The app executable loads only the framework now, not the patch dylib.
-          python3 - "$OUT" "$RUNNER_TEMP/app-executable" << 'PYEOF'
-          import plistlib, re, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as ipa:
-              name = next(n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
-              binary = name.rsplit("/", 1)[0] + "/" + plistlib.loads(ipa.read(name))["CFBundleExecutable"]
-              open(sys.argv[2], "wb").write(ipa.read(binary))
-          PYEOF
-          if otool -L "$RUNNER_TEMP/app-executable" | grep -Eq 'asignpatch\.dylib|slfix\.dylib'; then echo "::error::the app executable still loads the patch dylib directly"; otool -L "$RUNNER_TEMP/app-executable" | grep -E 'asignpatch|slfix'; exit 1; fi
-          # FBUsedFramework pulls slfix.dylib in from beside itself.
-          rm -rf "$RUNNER_TEMP/fw" && unzip -o -q "$OUT" "Payload/*.app/Frameworks/FBUsedFramework.framework/FBUsedFramework" -d "$RUNNER_TEMP/fw"
-          FWBIN=$(find "$RUNNER_TEMP/fw" -name FBUsedFramework -type f | head -1)
-          otool -L "$FWBIN" | grep -Fq '@loader_path/slfix.dylib' \
-            || { echo "::error::FBUsedFramework does not load @loader_path/slfix.dylib"; otool -L "$FWBIN" | tail -8; exit 1; }
-          echo "slfix.dylib embedded inside FBUsedFramework.framework; app loads only the framework."
+          if unzip -l "$OUT" | grep -qE 'Frameworks/(asignpatch|slfix)\.dylib$'; then echo "::error::a loose signing-patch dylib is still present in $OUT"; exit 1; fi
+          extract() { rm -rf "$2" && unzip -o -q "$OUT" "$1" -d "$2"; find "$2" -type f | head -1; }
+          APPEXE=$(extract "Payload/*.app/$(python3 -c "import plistlib,re,zipfile,sys;z=zipfile.ZipFile('$OUT');n=next(x for x in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist',x));print(plistlib.loads(z.read(n))['CFBundleExecutable'])")" "$RUNNER_TEMP/app")
+          FWBIN=$(extract "Payload/*.app/Frameworks/FBUsedFramework.framework/FBUsedFramework" "$RUNNER_TEMP/fw")
+          SHBIN=$(extract "Payload/*.app/Frameworks/FBSharedFramework.framework/FBSharedFramework" "$RUNNER_TEMP/sh")
+          # The app executable loads only Facebook's own frameworks now.
+          if otool -L "$APPEXE" | grep -Eq 'asignpatch\.dylib|slfix\.dylib|FBUsedFramework'; then echo "::error::the app executable still loads our dylibs directly"; otool -L "$APPEXE" | grep -E 'asignpatch|slfix|FBUsedFramework'; exit 1; fi
+          otool -L "$APPEXE" | grep -Fq 'FBSharedFramework.framework/FBSharedFramework' || { echo "::error::the app executable lost FBSharedFramework"; exit 1; }
+          # FBSharedFramework loads our framework; our framework loads slfix.
+          otool -L "$SHBIN" | grep -Fq '@rpath/FBUsedFramework.framework/FBUsedFramework' || { echo "::error::FBSharedFramework does not load FBUsedFramework"; otool -L "$SHBIN" | tail -8; exit 1; }
+          otool -L "$FWBIN" | grep -Fq '@loader_path/slfix.dylib' || { echo "::error::FBUsedFramework does not load @loader_path/slfix.dylib"; otool -L "$FWBIN" | tail -8; exit 1; }
+          echo "App loads only Facebook frameworks; FBShared→FBUsedFramework→slfix.dylib."
           echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
           ls -lh "$OUT"
 

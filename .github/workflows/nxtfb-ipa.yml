@@ -313,25 +313,29 @@ jobs:
           for FILE in EasyfbSafari manifest.json config.js content.js; do
             unzip -l "$OUT" | grep -q "PlugIns/EasyfbSafari.appex/$FILE\$" || { echo "::error::EasyfbSafari.appex/$FILE missing from $OUT"; exit 1; }
           done
-          # Relink so the app executable's dylib list looks stock (user request 2026-12-07):
+          # Relink so the app executable's dylib list looks stock and FBUsedFramework is not a
+          # top-level framework (user request 2026-12-07):
           #   app        loads only Facebook's own frameworks (FBShared, libavcodec, libavutil)
-          #   FBShared   loads FBUsedFramework; FBUsedFramework loads slfix.dylib (asignpatch, renamed)
-          # Pure Mach-O load-command edits; signatures are redone when the IPA is installed.
+          #   FBShared   loads FBUsedFramework (nested inside it); FBUsedFramework loads slfix.dylib
+          # Pure Mach-O load-command edits + folder move; signatures are redone when the IPA is installed.
           python3 ios_dylibs/scripts/relink_dylibs.py "$OUT" "$OUT"
-          unzip -l "$OUT" | grep -q 'Frameworks/FBUsedFramework.framework/slfix.dylib$' \
-            || { echo "::error::slfix.dylib is not inside FBUsedFramework.framework"; exit 1; }
+          NEST='Frameworks/FBSharedFramework.framework/Frameworks/FBUsedFramework.framework'
+          unzip -l "$OUT" | grep -q "$NEST/slfix.dylib\$" \
+            || { echo "::error::slfix.dylib is not inside the nested FBUsedFramework.framework"; exit 1; }
+          # No loose patch dylib, and no top-level FBUsedFramework.framework (it must be nested).
           if unzip -l "$OUT" | grep -qE 'Frameworks/(asignpatch|slfix)\.dylib$'; then echo "::error::a loose signing-patch dylib is still present in $OUT"; exit 1; fi
+          if unzip -l "$OUT" | grep -qE 'Payload/[^/]+\.app/Frameworks/FBUsedFramework\.framework/'; then echo "::error::FBUsedFramework.framework is still a top-level framework; it should be nested in FBSharedFramework"; exit 1; fi
           extract() { rm -rf "$2" && unzip -o -q "$OUT" "$1" -d "$2"; find "$2" -type f | head -1; }
           APPEXE=$(extract "Payload/*.app/$(python3 -c "import plistlib,re,zipfile,sys;z=zipfile.ZipFile('$OUT');n=next(x for x in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist',x));print(plistlib.loads(z.read(n))['CFBundleExecutable'])")" "$RUNNER_TEMP/app")
-          FWBIN=$(extract "Payload/*.app/Frameworks/FBUsedFramework.framework/FBUsedFramework" "$RUNNER_TEMP/fw")
+          FWBIN=$(extract "Payload/*.app/$NEST/FBUsedFramework" "$RUNNER_TEMP/fw")
           SHBIN=$(extract "Payload/*.app/Frameworks/FBSharedFramework.framework/FBSharedFramework" "$RUNNER_TEMP/sh")
           # The app executable loads only Facebook's own frameworks now.
           if otool -L "$APPEXE" | grep -Eq 'asignpatch\.dylib|slfix\.dylib|FBUsedFramework'; then echo "::error::the app executable still loads our dylibs directly"; otool -L "$APPEXE" | grep -E 'asignpatch|slfix|FBUsedFramework'; exit 1; fi
           otool -L "$APPEXE" | grep -Fq 'FBSharedFramework.framework/FBSharedFramework' || { echo "::error::the app executable lost FBSharedFramework"; exit 1; }
-          # FBSharedFramework loads our framework; our framework loads slfix.
-          otool -L "$SHBIN" | grep -Fq '@rpath/FBUsedFramework.framework/FBUsedFramework' || { echo "::error::FBSharedFramework does not load FBUsedFramework"; otool -L "$SHBIN" | tail -8; exit 1; }
+          # FBSharedFramework loads the nested framework; the nested framework loads slfix.
+          otool -L "$SHBIN" | grep -Fq '@loader_path/Frameworks/FBUsedFramework.framework/FBUsedFramework' || { echo "::error::FBSharedFramework does not load the nested FBUsedFramework"; otool -L "$SHBIN" | tail -8; exit 1; }
           otool -L "$FWBIN" | grep -Fq '@loader_path/slfix.dylib' || { echo "::error::FBUsedFramework does not load @loader_path/slfix.dylib"; otool -L "$FWBIN" | tail -8; exit 1; }
-          echo "App loads only Facebook frameworks; FBShared→FBUsedFramework→slfix.dylib."
+          echo "App loads only Facebook frameworks; FBUsedFramework nested in FBShared → slfix.dylib."
           echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
           ls -lh "$OUT"
 

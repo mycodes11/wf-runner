@@ -103,6 +103,8 @@ jobs:
       IPA_TAG: ${{ inputs.ipa_tag || 'fbn-ipa-latest' }}
       DISPLAY_NAME: ${{ inputs.display_name || 'Facebook' }}
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.facebook.Facebook' }}
+      # The Dual copy's bundle ID (user request 2026-12-09): installs beside the original Facebook.
+      DUAL_BUNDLE_ID: com.nxtwizard.Facebook
       RELEASE_VERSION_INPUT: ${{ inputs.version }}
       TESTFLIGHT_INPUT: ${{ inputs.testflight }}
       TESTFLIGHT_KEY_SET: ${{ secrets.ASC_KEY_P8 != '' }}
@@ -369,14 +371,34 @@ jobs:
           echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
           ls -lh "$OUT"
 
+      - name: Make the Dual copy (installs beside the original Facebook)
+        # User request 2026-12-09: the release above keeps Facebook's own bundle ID (jailbroken and signer installs
+        # replace the App Store Facebook); the Dual copy has its own (DUAL_BUNDLE_ID), so the original Facebook can stay
+        # for its push notifications. Same build, renamed: app and extension IDs, Easyfb's Safari scheme, and
+        # Facebook's own URL schemes left to the original (ios_dylibs/scripts/make_dual_ipa.py).
+        run: |
+          if [ "$BUNDLE_ID" = "$DUAL_BUNDLE_ID" ]; then
+            echo "::warning::This run's bundle ID is the Dual copy's ($DUAL_BUNDLE_ID): no Dual copy is made."
+            exit 0
+          fi
+          DUAL_OUT="${IPA_OUT%.ipa}-Dual.ipa"
+          python3 ios_dylibs/scripts/make_dual_ipa.py "$IPA_OUT" "$DUAL_OUT" "$DUAL_BUNDLE_ID"
+          # slfix still maps Facebook's original identity (login), and the nested layout is the repo build's.
+          python3 ios_dylibs/scripts/asign_identity.py --check "$DUAL_OUT"
+          unzip -l "$DUAL_OUT" | grep -q 'Frameworks/FBSharedFramework.framework/Frameworks/FBUsedFramework.framework/slfix.dylib$' \
+            || { echo "::error::the Dual copy lost the nested framework"; exit 1; }
+          echo "DUAL_OUT=$DUAL_OUT" >> "$GITHUB_ENV"
+          ls -lh "$DUAL_OUT"
+
       - name: Write repo metadata
-        # repo.nxtwizard.com reads <ipa>.json for What's New and Permissions.
+        # repo.nxtwizard.com reads <ipa>.json for What's New and Permissions, for each IPA of the release.
         env:
           WHATS_NEW: ${{ inputs.whats_new || '' }}
         run: |
-          META="${IPA_OUT%.ipa}.json"
+          for IPA_FILE in "$IPA_OUT" ${DUAL_OUT:+"$DUAL_OUT"}; do
+          META="${IPA_FILE%.ipa}.json"
           rm -rf meta && mkdir meta
-          python3 - "$IPA_OUT" meta << 'PYEOF'
+          python3 - "$IPA_FILE" meta << 'PYEOF'
           import plistlib, re, sys, zipfile
           ipa, out = sys.argv[1], sys.argv[2]
           with zipfile.ZipFile(ipa) as z:
@@ -414,12 +436,15 @@ jobs:
               "privacy": dict(sorted(privacy.items())),
               "entitlements": entitlements,
               "minOSVersion": info.get("MinimumOSVersion", ""),
+              # The IPA's own bundle ID: the Dual copy's differs, and the source lists each app under its own.
+              "bundleIdentifier": info.get("CFBundleIdentifier", ""),
           }
           json.dump(meta, open(sys.argv[1], "w"), indent=2)
           print(f"{len(privacy)} privacy strings, {len(entitlements)} entitlements, iOS {meta['minOSVersion']}+")
           PYEOF
           rm -rf meta
-          echo "META_OUT=$META" >> "$GITHUB_ENV"
+          if [ "$IPA_FILE" = "$IPA_OUT" ]; then echo "META_OUT=$META" >> "$GITHUB_ENV"; else echo "DUAL_META_OUT=$META" >> "$GITHUB_ENV"; fi
+          done
 
       - name: Publish release
         # Published as the nxtwizard account; NXTWIZARD_RELEASES_TOKEN is a
@@ -434,11 +459,14 @@ jobs:
             | grep '^nxtfb-ipa-' | while read -r OLD; do
                 gh release delete "$OLD" --repo "$RELEASE_REPO" --yes --cleanup-tag || true
               done
-          gh release create "$TAG" "$IPA_OUT" "$META_OUT" ios_dylibs/build/FBUsedFramework.framework.zip \
+          # The Dual copy (-Dual.ipa and its .json) goes into the same release; repo.nxtwizard.com lists it as its own app.
+          DUAL_FILES=()
+          [ -n "${DUAL_OUT:-}" ] && DUAL_FILES=("$DUAL_OUT" "$DUAL_META_OUT")
+          gh release create "$TAG" "$IPA_OUT" "$META_OUT" ${DUAL_FILES[@]+"${DUAL_FILES[@]}"} ios_dylibs/build/FBUsedFramework.framework.zip \
             --repo "$RELEASE_REPO" \
             --title "Easyfb ${APP_VERSION}" \
-            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with FBUsedFramework.framework (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. Sign before installing."
-          echo "Published $TAG as Easyfb ${APP_VERSION} (Facebook ${FB_VERSION})"
+            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with FBUsedFramework.framework (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. ${DUAL_OUT:+Easyfb Dual ($DUAL_OUT, bundle ID $DUAL_BUNDLE_ID) installs beside the original Facebook. }Sign before installing."
+          echo "Published $TAG as Easyfb ${APP_VERSION} (Facebook ${FB_VERSION})${DUAL_OUT:+, with $DUAL_OUT}"
 
       - name: Record release version
         # The release is already published; a problem here only leaves the
@@ -522,5 +550,6 @@ jobs:
             echo "### Easyfb ${APP_VERSION:-?}"
             echo "- Previous release: ${PREVIOUS_VERSION:-none}"
             echo "- Facebook: ${FB_VERSION:-?} (${FB_BUILD:-?})"
+            echo "- Dual copy: ${DUAL_OUT:-not made} (${DUAL_BUNDLE_ID})"
             echo "- TestFlight: $TESTFLIGHT_LINE"
           } >> "$GITHUB_STEP_SUMMARY"

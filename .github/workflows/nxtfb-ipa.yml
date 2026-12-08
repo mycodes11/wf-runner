@@ -265,6 +265,10 @@ jobs:
 
       - name: Prepare IPA (launcher icons, Emerald app icon, background audio + location)
         run: |
+          # The signing patch (slfix.dylib) learns Facebook's original identity from Asign* Info.plist keys that
+          # AppAssassin writes; a plain decrypted base (589.0.0) has none, and 1.0.23 could not log in. Derive them
+          # from each bundle's signed entitlements, here on the base: cyan -b/-s later hide the original identity.
+          python3 ios_dylibs/scripts/asign_identity.py facebook.ipa facebook.ipa
           python3 ios_dylibs/scripts/add_app_icons.py facebook.ipa facebook.ipa
           python3 ios_dylibs/scripts/enable_background_audio.py facebook.ipa prepared.ipa --mode location
           # Easyfb's Emerald becomes the app's own icon (user request 2026-12-06), as the repo and TestFlight show it;
@@ -344,6 +348,8 @@ jobs:
           otool -L "$SHBIN" | grep -Fq '@loader_path/../FBUsedFramework.framework/FBUsedFramework' || { echo "::error::FBSharedFramework does not load FBUsedFramework"; otool -L "$SHBIN" | tail -8; exit 1; }
           otool -L "$FWBIN" | grep -Fq '@loader_path/../slfix.dylib' || { echo "::error::FBUsedFramework does not load @loader_path/../slfix.dylib"; otool -L "$FWBIN" | tail -8; exit 1; }
           echo "App loads only Facebook frameworks; FBShared → FBUsedFramework (top-level) → slfix.dylib (loose); TestFlight-valid."
+          # The patch's identity keys survived cyan (without them Facebook reaches its login screen and cannot log in).
+          python3 ios_dylibs/scripts/asign_identity.py --check "$OUT"
           # TestFlight uploads THIS top-level IPA — App Store Connect rejects a nested framework / embedded dylib.
           cp "$OUT" "$RUNNER_TEMP/testflight-base.ipa"
           echo "TESTFLIGHT_IPA=$RUNNER_TEMP/testflight-base.ipa" >> "$GITHUB_ENV"

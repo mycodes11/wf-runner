@@ -1,9 +1,10 @@
 name: Build NXTFB production IPA
 
 # Production: NXTFB as one framework named FBUsedFramework.framework (EasyFB + PiPFB + NotiFB, logging and Safe Mode
-# compiled out; Frameworks/FBUsedFramework.framework in the app, no loose dylib) injected into the Facebook IPA attached to the `fbn-ipa-latest`
-# release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
-# (FB_PRODUCTION build of the same files).
+# compiled out; Frameworks/FBUsedFramework.framework in the app, no loose dylib) injected into the newest Facebook IPA attached to the
+# `fbn-ipa-latest` release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
+# (FB_PRODUCTION build of the same files). Any decrypted Facebook IPA can be the base: the signing-compatibility
+# patch (slfix.dylib) comes from the repo, not from the base (user request 2026-12-08).
 #
 # Where it runs: in the repository that holds the sources, or in a separate
 # runner repository that holds only this file (as the test dylib workflows do).
@@ -237,8 +238,10 @@ jobs:
 
       - name: Fetch Facebook IPA
         run: |
+          # The newest .ipa in the release is the base (user request 2026-12-08: the latest IPA for every
+          # build), so a Facebook update is one upload; an older one left beside it is ignored.
           ASSET=$(gh release view "$IPA_TAG" --repo "$SOURCE_REPO" --json assets \
-            --jq '[.assets[].name | select(endswith(".ipa"))][0] // empty' || true)
+            --jq '[.assets[] | select(.name | endswith(".ipa"))] | sort_by(.createdAt) | last | .name // empty' || true)
           if [ -z "$ASSET" ]; then
             echo "::error::Release '$IPA_TAG' of $SOURCE_REPO has no .ipa asset that this run can read. Upload the decrypted Facebook IPA to that release; in a runner repository the secret SOURCE_REPO_PAT must be able to read $SOURCE_REPO."
             exit 1
@@ -306,13 +309,6 @@ jobs:
           PYEOF
           otool -L "$RUNNER_TEMP/app-executable" | grep -F '@rpath/FBUsedFramework.framework/FBUsedFramework' \
             || { echo "::error::The app's executable does not load @rpath/FBUsedFramework.framework/FBUsedFramework"; otool -L "$RUNNER_TEMP/app-executable" | tail -5; exit 1; }
-          # asignpatch.dylib: the signing-compatibility dependency the base IPA ships. On a re-signed
-          # install it is what lets Facebook connect and log in (device report 2026-12-07: without it the
-          # app reaches the login screen and fails with TigonLigerErrorDomain readEOF; the built-in
-          # FBSideloadFix.h does not replace it and stands down when it is present). cyan -e removes only
-          # PlugIns/extensions, so the base's loose Frameworks/asignpatch.dylib must still be here now.
-          unzip -l "$OUT" | grep -q 'Frameworks/asignpatch.dylib$' \
-            || { echo "::error::asignpatch.dylib missing from $OUT — a re-signed install would not connect. The base IPA ($IPA_TAG) must carry Frameworks/asignpatch.dylib."; exit 1; }
           # Download Live Activity (Dynamic Island), named "Activity" so it blends with Facebook's own plugins.
           python3 ios_dylibs/scripts/add_live_activity.py "$OUT" "$OUT" ios_dylibs/build/Activity.appex
           unzip -l "$OUT" | grep -q 'PlugIns/Activity.appex/Activity$' || { echo "::error::Activity.appex missing from $OUT"; exit 1; }
@@ -325,13 +321,16 @@ jobs:
           # (user request 2026-12-08 — nesting a framework / embedding a dylib is rejected by ASC):
           #   app        loads only Facebook's own frameworks (FBShared, libavcodec, libavutil)
           #   FBShared   loads @loader_path/../FBUsedFramework.framework/FBUsedFramework (top-level)
-          #   FBUsedFramework loads @loader_path/../slfix.dylib (asignpatch, renamed, loose top-level)
+          #   FBUsedFramework loads @loader_path/../slfix.dylib (loose top-level)
+          # slfix.dylib is the signing-compatibility patch (asignpatch, renamed), kept in the repo as
+          # ios_dylibs/assets/slfix.dylib: without it a re-signed install reaches the login screen but cannot
+          # connect (FBSideloadFix.h, device report 2026-12-07). A copy the base ships is dropped for ours.
           # Pure Mach-O load-command edits; signatures are redone when the IPA is installed.
           python3 ios_dylibs/scripts/relink_dylibs.py "$OUT" "$OUT"
-          # slfix is a loose top-level dylib (ASC allows this; it is where the base ships asignpatch);
+          # slfix is a loose top-level dylib (ASC allows this);
           # the framework stays a normal top-level framework; nothing is nested inside FBSharedFramework.
           unzip -l "$OUT" | grep -q 'Frameworks/slfix.dylib$' || { echo "::error::slfix.dylib is not a loose top-level dylib"; exit 1; }
-          if unzip -l "$OUT" | grep -q 'Frameworks/asignpatch.dylib$'; then echo "::error::asignpatch.dylib was not renamed to slfix.dylib"; exit 1; fi
+          if unzip -l "$OUT" | grep -q 'Frameworks/asignpatch.dylib$'; then echo "::error::the base IPA's own asignpatch.dylib was left in (ours ships as slfix.dylib)"; exit 1; fi
           unzip -l "$OUT" | grep -q 'Frameworks/FBUsedFramework.framework/FBUsedFramework$' || { echo "::error::FBUsedFramework.framework is not a top-level framework"; exit 1; }
           if unzip -l "$OUT" | grep -q 'FBSharedFramework.framework/Frameworks/'; then echo "::error::FBSharedFramework has a nested Frameworks dir (ASC rejects this)"; exit 1; fi
           extract() { rm -rf "$2" && unzip -o -q "$OUT" "$1" -d "$2"; find "$2" -type f | head -1; }

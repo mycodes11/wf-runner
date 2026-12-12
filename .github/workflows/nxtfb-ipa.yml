@@ -108,6 +108,9 @@ jobs:
       RELEASE_VERSION_INPUT: ${{ inputs.version }}
       TESTFLIGHT_INPUT: ${{ inputs.testflight }}
       TESTFLIGHT_KEY_SET: ${{ secrets.ASC_KEY_P8 != '' }}
+      # Secret-salt for class-name tokens (un-guessable). Same value must be set in every product's
+      # build job (easyfb/pipfb/notifb) or the cross-dylib licence tokens stop matching.
+      FB_CLASS_SECRET: ${{ secrets.FB_CLASS_SECRET }}
     steps:
       - name: Resolve source target
         # Build log 2026-12-04: the job ran in a runner repository that holds only this

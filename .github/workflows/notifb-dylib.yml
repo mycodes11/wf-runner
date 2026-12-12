@@ -93,6 +93,10 @@ jobs:
 
       - name: Build NotiFB dylib
         working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          # Secret-salt for class-name tokens (un-guessable). Must be the SAME value in every
+          # product's build job (easyfb/pipfb/notifb/nxtfb) or the licence tokens stop matching.
+          FB_CLASS_SECRET: ${{ secrets.FB_CLASS_SECRET }}
         run: |
           chmod +x scripts/ci-build-notifb.sh scripts/build.sh
           ./scripts/ci-build-notifb.sh

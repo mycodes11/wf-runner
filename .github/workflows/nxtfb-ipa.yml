@@ -1,7 +1,7 @@
 name: Build NXTFB production IPA
 
-# Production: NXTFB as one framework named FBUsedFramework.framework (EasyFB + PiPFB + NotiFB, logging and Safe Mode
-# compiled out; Frameworks/FBUsedFramework.framework in the app, no loose dylib) injected into the newest Facebook IPA attached to the
+# Production: NXTFB as one framework named FBUsedFramework.framework (EasyFB + PiPFB + NotiFB, logging as the portal's
+# release switch says: on, as in test builds; off, compiled out. Safe Mode compiled out; Frameworks/FBUsedFramework.framework in the app, no loose dylib) injected into the newest Facebook IPA attached to the
 # `fbn-ipa-latest` release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
 # (FB_PRODUCTION build of the same files). Any decrypted Facebook IPA can be the base: the signing-compatibility
 # patch (slfix.dylib) comes from the repo, not from the base (user request 2026-12-08).
@@ -225,12 +225,52 @@ jobs:
           sudo xcode-select -s "$XCODE_PATH"
           echo "Using: $(xcodebuild -version)"
 
+      - name: Read the release logging switch
+        # The portal's Administration > Support > Logging > "Release builds" (user request 2026-12-12: a master
+        # switch "for repo/testflight"; off, the next release is built with everything related to logs removed;
+        # on again, with it). The licensing service mirrors it to the database's public tweakConfig/logging
+        # (ios_dylibs/licensing/functions/support.mjs, CONFIG_PATH), read here without credentials. One build makes
+        # both the repo IPA and the TestFlight upload, so both follow it. Never set: on (the default); so is a
+        # database whose rules do not let it be read yet (401: the rules that publish it are not deployed, and
+        # then nothing can have turned it off). Not read otherwise (no answer, or an answer that is neither):
+        # the run stops rather than guess.
+        env:
+          LOGGING_SWITCH_URL: https://spacenxt-app-default-rtdb.firebaseio.com/tweakConfig/logging/release.json
+        run: |
+          STATUS=""
+          VALUE=""
+          for TRY in 1 2 3 4 5; do
+            if RESPONSE="$(curl -sS --max-time 20 -w '\n%{http_code}' "$LOGGING_SWITCH_URL")"; then
+              STATUS="${RESPONSE##*$'\n'}"
+              VALUE="$(printf '%s' "${RESPONSE%$'\n'*}" | tr -d ' \r\n')"
+              case "$STATUS" in 200|401) break ;; esac
+            fi
+            STATUS=""
+            VALUE=""
+            echo "The switch could not be read (try $TRY of 5)"
+            sleep $((TRY * 4))
+          done
+          case "$STATUS:$VALUE" in
+            200:true|200:null) NXTFB_LOGGING=1 ;;
+            200:false) NXTFB_LOGGING=0 ;;
+            401:*) NXTFB_LOGGING=1
+                   echo "::warning::The database does not let the release logging switch be read yet (its rules are not deployed): this release is built with logging, the default." ;;
+            *) echo "::error::The release logging switch could not be read from $LOGGING_SWITCH_URL (status ${STATUS:-none}, answer '${VALUE:-none}'). Nothing was built; start the run again."; exit 1 ;;
+          esac
+          echo "NXTFB_LOGGING=$NXTFB_LOGGING" >> "$GITHUB_ENV"
+          if [ "$NXTFB_LOGGING" = 1 ]; then
+            echo "Logging: on (the portal's release switch: ${VALUE:-not readable}). This release logs as the test builds do."
+          else
+            echo "::notice::Logging: off (the portal's release switch). This release is built with all logging compiled out."
+          fi
+
       - name: Build FBUsedFramework.framework
         working-directory: ios_dylibs
         run: |
           chmod +x scripts/ci-build-nxtfb.sh scripts/build.sh
-          # The release version is compiled in and shown in Help & Support as "EasyFB version".
-          NXTFB_RELEASE_VERSION="$APP_VERSION" ./scripts/ci-build-nxtfb.sh
+          # The release version is compiled in and shown in Help & Support as "EasyFB version". NXTFB_LOGGING (the
+          # step before) decides whether logging is compiled in; build.sh checks the binary both ways.
+          NXTFB_RELEASE_VERSION="$APP_VERSION" NXTFB_LOGGING="$NXTFB_LOGGING" ./scripts/ci-build-nxtfb.sh
           strings -n 3 build/FBUsedFramework.framework/FBUsedFramework > "$RUNNER_TEMP/nxtfb-strings.txt"
           grep -Fxq "$APP_VERSION" "$RUNNER_TEMP/nxtfb-strings.txt" || { echo "::error::Release version $APP_VERSION is not in FBUsedFramework"; exit 1; }
           test -f build/FBUsedFramework.framework/FBUsedFramework && test -f build/FBUsedFramework.framework/Info.plist
@@ -438,6 +478,8 @@ jobs:
               "minOSVersion": info.get("MinimumOSVersion", ""),
               # The IPA's own bundle ID: the Dual copy's differs, and the source lists each app under its own.
               "bundleIdentifier": info.get("CFBundleIdentifier", ""),
+              # Built with logging or without (the portal's release switch): the portal shows it for the newest release.
+              "logging": os.environ.get("NXTFB_LOGGING", "1") == "1",
           }
           json.dump(meta, open(sys.argv[1], "w"), indent=2)
           print(f"{len(privacy)} privacy strings, {len(entitlements)} entitlements, iOS {meta['minOSVersion']}+")
@@ -462,10 +504,11 @@ jobs:
           # The Dual copy (-Dual.ipa and its .json) goes into the same release; repo.nxtwizard.com lists it as its own app.
           DUAL_FILES=()
           [ -n "${DUAL_OUT:-}" ] && DUAL_FILES=("$DUAL_OUT" "$DUAL_META_OUT")
+          if [ "${NXTFB_LOGGING:-1}" = 1 ]; then LOGGING_NOTE="Logging is on, as in test builds (the portal's release switch)."; else LOGGING_NOTE="Logging is compiled out (the portal's release switch)."; fi
           gh release create "$TAG" "$IPA_OUT" "$META_OUT" ${DUAL_FILES[@]+"${DUAL_FILES[@]}"} ios_dylibs/build/FBUsedFramework.framework.zip \
             --repo "$RELEASE_REPO" \
             --title "Easyfb ${APP_VERSION}" \
-            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with FBUsedFramework.framework (EasyFB + PiPFB + NotiFB). Logging and Safe Mode are compiled out; EasyFB, PiPFB and NotiFB licenses apply. ${DUAL_OUT:+Easyfb Dual ($DUAL_OUT, bundle ID $DUAL_BUNDLE_ID) installs beside the original Facebook. }Sign before installing."
+            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with FBUsedFramework.framework (EasyFB + PiPFB + NotiFB). ${LOGGING_NOTE} Safe Mode is compiled out; EasyFB, PiPFB and NotiFB licenses apply. ${DUAL_OUT:+Easyfb Dual ($DUAL_OUT, bundle ID $DUAL_BUNDLE_ID) installs beside the original Facebook. }Sign before installing."
           echo "Published $TAG as Easyfb ${APP_VERSION} (Facebook ${FB_VERSION})${DUAL_OUT:+, with $DUAL_OUT}"
 
       - name: Record release version
@@ -546,9 +589,15 @@ jobs:
             true:*) TESTFLIGHT_LINE="not reached" ;;
             *) TESTFLIGHT_LINE="off for this run" ;;
           esac
+          case "${NXTFB_LOGGING:-}" in
+            1) LOGGING_LINE="on, as in test builds (the portal's release switch)" ;;
+            0) LOGGING_LINE="compiled out (the portal's release switch)" ;;
+            *) LOGGING_LINE="not read" ;;
+          esac
           {
             echo "### Easyfb ${APP_VERSION:-?}"
             echo "- Previous release: ${PREVIOUS_VERSION:-none}"
+            echo "- Logging: $LOGGING_LINE"
             echo "- Facebook: ${FB_VERSION:-?} (${FB_BUILD:-?})"
             echo "- Dual copy: ${DUAL_OUT:-not made} (${DUAL_BUNDLE_ID})"
             echo "- TestFlight: $TESTFLIGHT_LINE"

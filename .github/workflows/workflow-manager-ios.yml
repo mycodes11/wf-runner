@@ -206,6 +206,20 @@ jobs:
             sed -i '' "1s/^/platform :ios, '15.0'\n/" Podfile
           fi
 
+      # ----- Widget extension: Live Activities (lock screen, Dynamic Island)
+      #       and the home-screen runs widget. Added before pod install; the
+      #       build below falls back to a build without it if it fails. -----
+      - name: Add widget extension
+        id: widgets
+        continue-on-error: true
+        working-directory: workflow_manager/ios
+        run: |
+          if ! gem list -i xcodeproj > /dev/null 2>&1; then
+            gem install xcodeproj --no-document
+          fi
+          ruby scripts/add_widget_extension.rb
+          echo "added=true" >> "$GITHUB_OUTPUT"
+
       # ----- Cache CocoaPods (Pods + specs repo) -----
       - name: Cache CocoaPods
         id: pods-cache
@@ -265,13 +279,25 @@ jobs:
           curl -s -X PATCH "${FIREBASE_DATABASE_URL}/buildReleases/${PENDING_ID}.json?auth=${FIREBASE_AUTH}" \
             -H "Content-Type: application/json" \
             -d '{"step":"compiling","stepLabel":"Compiling iOS app..."}' &
-          flutter build ios --release --no-codesign --no-tree-shake-icons --suppress-analytics 2>&1 | while IFS= read -r line; do
-            echo "$line"
-            ESCAPED=$(echo "$line" | jq -Rs .)
-            curl -s -X POST "${FIREBASE_DATABASE_URL}/buildLogs/${PENDING_ID}/lines.json?auth=${FIREBASE_AUTH}" \
-              -H "Content-Type: application/json" \
-              -d "{\"step\":\"compile\",\"text\":${ESCAPED},\"ts\":$(date +%s000)}" > /dev/null 2>&1 &
-          done
+          build_ios() {
+            flutter build ios --release --no-codesign --no-tree-shake-icons --suppress-analytics 2>&1 | while IFS= read -r line; do
+              echo "$line"
+              ESCAPED=$(echo "$line" | jq -Rs .)
+              curl -s -X POST "${FIREBASE_DATABASE_URL}/buildLogs/${PENDING_ID}/lines.json?auth=${FIREBASE_AUTH}" \
+                -H "Content-Type: application/json" \
+                -d "{\"step\":\"compile\",\"text\":${ESCAPED},\"ts\":$(date +%s000)}" > /dev/null 2>&1 &
+            done
+          }
+          if ! build_ios; then
+            BACKUP="ios/Runner.xcodeproj/project.pbxproj.wfm-backup"
+            if [ "${{ steps.widgets.outputs.added }}" = "true" ] && [ -f "$BACKUP" ]; then
+              echo "::warning title=Widget extension::The build with the widget extension failed; building again without it (no Live Activities or home-screen widget in this build). The extension's errors are in the log above."
+              cp "$BACKUP" ios/Runner.xcodeproj/project.pbxproj
+              build_ios
+            else
+              exit 1
+            fi
+          fi
           echo "✅ Flutter iOS build completed"
 
       - name: Create IPA

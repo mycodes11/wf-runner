@@ -1,0 +1,39 @@
+name: Auto Build Dispatcher
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: auto-build-dispatcher-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch-builds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          lfs: false
+
+      - name: Detect changes and dispatch builds
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILDER_PAT: ${{ secrets.BUILDER_PAT || github.token }}
+          SOURCE_REPO_PAT: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+        run: |
+          sed -i 's/\r$//' .github/scripts/auto-build-dispatcher.sh
+          chmod +x .github/scripts/auto-build-dispatcher.sh
+          ./.github/scripts/auto-build-dispatcher.sh

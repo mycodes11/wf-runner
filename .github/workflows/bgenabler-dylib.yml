@@ -22,6 +22,10 @@ name: Build BGEnabler dylib
 # itself never go to the log or to the run's artifacts: the link is read from
 # the event file (a step's expressions and env are printed before anything can
 # hide them), and the IPA is uploaded to the source repository's release only.
+# Security (as the production workflow nxtfb-ipa.yml; ios_dylibs/PROJECT.md "Test-dylib workflows: the release
+# hardening"): each secret reaches only the steps that use it, never the whole job; actions/checkout and cyan are
+# pinned to commits, and the checkout leaves no credentials on disk, so the step that runs cyan (third-party code)
+# can read no token.
 on:
   push:
     branches: [main]
@@ -112,7 +116,9 @@ jobs:
           fi
 
       - name: Checkout source repository
-        uses: actions/checkout@v4
+        # Pinned to a commit (v4.4.0), not a tag that can move; the token is not left in source/.git/config,
+        # where every later step (cyan's among them) could read it.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ env.SOURCE_BRANCH }}
@@ -120,6 +126,7 @@ jobs:
           path: source
           fetch-depth: 1
           lfs: false
+          persist-credentials: false
 
       - name: Resolve build root
         run: |
@@ -194,10 +201,12 @@ jobs:
 
       - name: Put BGEnabler and the audio background mode into the IPA
         if: env.HAVE_IPA == '1'
+        # cyan rewrites the IPA, so it is pinned to the commit the production workflow reviewed (cyan 1.4.4, the tip
+        # of main since 2025-03-18), not whatever main holds on the day. A newer cyan changes both workflows.
         run: |
           python3 "$BUILD_ROOT/scripts/enable_background_audio.py" input.ipa prepared.ipa
           brew install ldid
-          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/740d3716dcd98c20c000f12cdb88f1f0b2a533a4.zip
           cyan -i prepared.ipa -o output.ipa -f "$BUILD_ROOT/build/$INJECT_PRODUCT.dylib" -s
           test -f output.ipa
           unzip -l output.ipa | grep "$INJECT_PRODUCT.dylib" > /dev/null || { echo "::error::$INJECT_PRODUCT.dylib is missing from the IPA"; exit 1; }

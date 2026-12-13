@@ -14,6 +14,12 @@ name: Build NXTFB production IPA
 # version is recorded there. Publishing needs NXTWIZARD_RELEASES_TOKEN in the
 # repository the run is started in.
 #
+# Release security (review of 2026-12-13, ios_dylibs/PROJECT.md "Repo release: security review"): the runner
+# repository is public, so its logs are too. Each secret reaches only the steps that use it; third-party code is
+# pinned (actions/checkout, cyan); the Facebook base is checked for injected code before anything is built on it,
+# and every IPA that ships is checked against it (scripts/vet_ipa.py); each IPA's SHA-256 is published with it; a
+# new release replaces the old one only once it is complete.
+#
 # TestFlight (internal testers): off unless the run asks for it. Tick "testflight"
 # when starting the run (or set the field to true; -f testflight=true) and, with the
 # secret ASC_KEY_P8 set in the repository the run is started in, the released IPA is
@@ -97,9 +103,11 @@ jobs:
       cancel-in-progress: true
     runs-on: macos-15
     timeout-minutes: 45
+    # Secrets are handed to the steps that use them, never to the whole job (repo release security review,
+    # 2026-12-13, ios_dylibs/PROJECT.md): the source repository's token to the checkout, the Facebook IPA's
+    # download and the version record; FB_CLASS_SECRET to the build. The steps that run third-party tools
+    # (cyan, ldid) see neither, and the checkout keeps no credentials on disk.
     env:
-      # Reads the source repository's releases (the Facebook IPA) and records the version there.
-      GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
       IPA_TAG: ${{ inputs.ipa_tag || 'fbn-ipa-latest' }}
       DISPLAY_NAME: ${{ inputs.display_name || 'Facebook' }}
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.facebook.Facebook' }}
@@ -108,9 +116,6 @@ jobs:
       RELEASE_VERSION_INPUT: ${{ inputs.version }}
       TESTFLIGHT_INPUT: ${{ inputs.testflight }}
       TESTFLIGHT_KEY_SET: ${{ secrets.ASC_KEY_P8 != '' }}
-      # Secret-salt for class-name tokens (un-guessable). Same value must be set in every product's
-      # build job (easyfb/pipfb/notifb) or the cross-dylib licence tokens stop matching.
-      FB_CLASS_SECRET: ${{ secrets.FB_CLASS_SECRET }}
     steps:
       - name: Resolve source target
         # Build log 2026-12-04: the job ran in a runner repository that holds only this
@@ -150,14 +155,16 @@ jobs:
           fi
 
       - name: Checkout source repository
-        # Into the workspace root: every later step finds ios_dylibs/ where it always was.
-        uses: actions/checkout@v4
+        # Into the workspace root: every later step finds ios_dylibs/ where it always was. Pinned to a commit
+        # (v4.4.0), and the token is not left in .git/config for later steps ("Record release version" names it).
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ env.SOURCE_BRANCH }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           fetch-depth: 1
           lfs: false
+          persist-credentials: false
 
       - name: Check sources
         run: |
@@ -166,7 +173,8 @@ jobs:
             ls -la
             exit 1
           fi
-          echo "Building $SOURCE_REPO@$(git log -1 --format='%h %s')"
+          # The commit alone: this log is public, and the private repository's commit messages stay out of it.
+          echo "Building $SOURCE_REPO@$(git log -1 --format='%H')"
 
       - name: Check release version
         # Without a version (empty, or the pre-filled number left as it is) the
@@ -269,6 +277,10 @@ jobs:
 
       - name: Build FBUsedFramework.framework
         working-directory: ios_dylibs
+        env:
+          # Secret-salt for class-name tokens (un-guessable). Same value must be set in every product's
+          # build job (easyfb/pipfb/notifb) or the cross-dylib licence tokens stop matching.
+          FB_CLASS_SECRET: ${{ secrets.FB_CLASS_SECRET }}
         run: |
           chmod +x scripts/ci-build-nxtfb.sh scripts/build.sh
           # The release version is compiled in and shown in Help & Support as "EasyFB version". NXTFB_LOGGING (the
@@ -282,6 +294,9 @@ jobs:
           ls -lh build/FBUsedFramework.framework.zip
 
       - name: Fetch Facebook IPA
+        env:
+          # Reads the source repository's releases (the Facebook IPA).
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
         run: |
           # The newest .ipa in the release is the base (user request 2026-12-08: the latest IPA for every
           # build), so a Facebook update is one upload; an older one left beside it is ignored.
@@ -307,6 +322,14 @@ jobs:
               env.write(f"FB_VERSION={version}\nFB_BUILD={build}\n")
           PYEOF
           ls -lh facebook.ipa
+          # Whatever code the base carries ships to every user. Decrypted IPAs circulate with tweaks injected (a
+          # Facebook 557.0 "@iosdecrypted_injected" carries Glow.dylib, CydiaSubstrate and zxPluginsInject), so only
+          # Facebook's own app, frameworks and extensions (and AppAssassin's patch, which the build replaces) pass.
+          python3 ios_dylibs/scripts/vet_ipa.py base facebook.ipa
+          FB_SHA256="$(shasum -a 256 facebook.ipa | cut -d' ' -f1)"
+          echo "FB_ASSET=$ASSET" >> "$GITHUB_ENV"
+          echo "FB_SHA256=$FB_SHA256" >> "$GITHUB_ENV"
+          echo "Base: $ASSET, SHA-256 $FB_SHA256"
 
       - name: Prepare IPA (launcher icons, Emerald app icon, background audio + location)
         run: |
@@ -321,9 +344,11 @@ jobs:
           python3 ios_dylibs/scripts/emerald_icon.py ipa prepared.ipa prepared.ipa ios_dylibs/assets/app_icons
 
       - name: Install cyan (pyzule-rw)
+        # cyan rewrites the IPA every user installs, so it is pinned to a reviewed commit (cyan 1.4.4, the tip of
+        # main since 2025-03-18), not whatever main holds on the day. A newer cyan is a deliberate change of this line.
         run: |
           brew install ldid
-          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/740d3716dcd98c20c000f12cdb88f1f0b2a533a4.zip
 
       - name: Inject FBUsedFramework.framework
         run: |
@@ -339,6 +364,10 @@ jobs:
                -b "$BUNDLE_ID" \
                -s
           test -f "$OUT"
+          # cyan leaves the entitlements it signed with in the app (cyan.entitlements, shipped in 1.0.43): nothing
+          # reads it later, and it names the tool that made the IPA. Taken out before anything is built on it.
+          if unzip -l "$OUT" | grep -qE 'Payload/[^/]+\.app/cyan\.entitlements$'; then zip -q -d "$OUT" 'Payload/*.app/cyan.entitlements'; fi
+          if unzip -l "$OUT" | grep -q 'cyan\.entitlements'; then echo "::error::cyan.entitlements is still in $OUT"; exit 1; fi
           for FILE in FBUsedFramework Info.plist; do
             unzip -l "$OUT" | grep -q "Frameworks/FBUsedFramework.framework/$FILE\$" || { echo "::error::FBUsedFramework.framework/$FILE missing from $OUT"; exit 1; }
           done
@@ -433,6 +462,15 @@ jobs:
           echo "DUAL_OUT=$DUAL_OUT" >> "$GITHUB_ENV"
           ls -lh "$DUAL_OUT"
 
+      - name: Check the IPAs that ship against the base
+        # Every binary and every library load in what ships must be the base's (checked when it was fetched) or ours
+        # where the build puts them (FBUsedFramework, slfix.dylib, Activity, Safari). Code a build tool added on its
+        # own stops the run here, before anything is published or uploaded.
+        run: |
+          python3 ios_dylibs/scripts/vet_ipa.py release facebook.ipa "$IPA_OUT"
+          if [ -n "${DUAL_OUT:-}" ]; then python3 ios_dylibs/scripts/vet_ipa.py release facebook.ipa "$DUAL_OUT"; fi
+          python3 ios_dylibs/scripts/vet_ipa.py release facebook.ipa "$TESTFLIGHT_IPA"
+
       - name: Write repo metadata
         # repo.nxtwizard.com reads <ipa>.json for What's New and Permissions, for each IPA of the release.
         env:
@@ -452,9 +490,15 @@ jobs:
               open(f"{out}/binary", "wb").write(z.read(binary))
           PYEOF
           ldid -e meta/binary > meta/entitlements.plist 2>/dev/null || true
-          python3 - "$META" << 'PYEOF'
-          import json, os, plistlib, sys
+          python3 - "$META" "$IPA_FILE" << 'PYEOF'
+          import hashlib, json, os, plistlib, sys
           info = plistlib.load(open("meta/Info.plist", "rb"))
+          # The IPA's SHA-256, of the very file the release uploads (nothing changes it after this step). The repo
+          # source gives it to AltStore, which installs a download only when it matches (licensing/functions/repo.mjs).
+          digest = hashlib.sha256()
+          with open(sys.argv[2], "rb") as ipa:
+              for block in iter(lambda: ipa.read(1 << 20), b""):
+                  digest.update(block)
           privacy = {k: v for k, v in info.items() if k.startswith("NS") and k.endswith("UsageDescription") and isinstance(v, str)}
           entitlements = []
           raw = open("meta/entitlements.plist", "rb").read().strip()
@@ -483,9 +527,12 @@ jobs:
               "bundleIdentifier": info.get("CFBundleIdentifier", ""),
               # Built with logging or without (the portal's release switch): the portal shows it for the newest release.
               "logging": os.environ.get("NXTFB_LOGGING", "1") == "1",
+              "sha256": digest.hexdigest(),
+              # The Facebook IPA it was built on (fbn-ipa-latest), checked by vet_ipa.py: what each release shipped.
+              "facebookSha256": os.environ.get("FB_SHA256", ""),
           }
           json.dump(meta, open(sys.argv[1], "w"), indent=2)
-          print(f"{len(privacy)} privacy strings, {len(entitlements)} entitlements, iOS {meta['minOSVersion']}+")
+          print(f"{len(privacy)} privacy strings, {len(entitlements)} entitlements, iOS {meta['minOSVersion']}+, SHA-256 {meta['sha256']}")
           PYEOF
           rm -rf meta
           if [ "$IPA_FILE" = "$IPA_OUT" ]; then echo "META_OUT=$META" >> "$GITHUB_ENV"; else echo "DUAL_META_OUT=$META" >> "$GITHUB_ENV"; fi
@@ -500,19 +547,31 @@ jobs:
         run: |
           if [ -z "$GH_TOKEN" ]; then echo "::error::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions): $IPA_OUT was built but cannot be published."; exit 1; fi
           TAG="nxtfb-ipa-$(date +%Y%m%d-%H%M%S)"
-          gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName --jq '.[].tagName' \
-            | grep '^nxtfb-ipa-' | while read -r OLD; do
-                gh release delete "$OLD" --repo "$RELEASE_REPO" --yes --cleanup-tag || true
-              done
+          # The releases this one replaces, listed now and deleted only once it is published: repo.nxtwizard.com
+          # serves the newest release, so the current one stays until a complete new one is up (deleted first, as
+          # before 2026-12-13, a failed upload left the repo with nothing to serve).
+          OLD_TAGS="$(gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName --jq '.[].tagName' | grep '^nxtfb-ipa-' || true)"
           # The Dual copy (-Dual.ipa and its .json) goes into the same release; repo.nxtwizard.com lists it as its own app.
           DUAL_FILES=()
           [ -n "${DUAL_OUT:-}" ] && DUAL_FILES=("$DUAL_OUT" "$DUAL_META_OUT")
           if [ "${NXTFB_LOGGING:-1}" = 1 ]; then LOGGING_NOTE="Logging is on, as in test builds (the portal's release switch)."; else LOGGING_NOTE="Logging is compiled out (the portal's release switch)."; fi
+          # Each file's SHA-256 (the .json beside each IPA carries it too, for the repo source and AltStore).
+          SHA_LINES="$(for FILE in "$IPA_OUT" ${DUAL_OUT:+"$DUAL_OUT"}; do printf -- '- %s: %s\n' "$FILE" "$(shasum -a 256 "$FILE" | cut -d' ' -f1)"; done)"
+          NOTES="Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with FBUsedFramework.framework (EasyFB + PiPFB + NotiFB). ${LOGGING_NOTE} Safe Mode is compiled out; EasyFB, PiPFB and NotiFB licenses apply. ${DUAL_OUT:+Easyfb Dual ($DUAL_OUT, bundle ID $DUAL_BUNDLE_ID) installs beside the original Facebook. }Sign before installing.
+
+          SHA-256:
+          ${SHA_LINES}
+          - Facebook base ${FB_ASSET:-}: ${FB_SHA256:-}"
           gh release create "$TAG" "$IPA_OUT" "$META_OUT" ${DUAL_FILES[@]+"${DUAL_FILES[@]}"} ios_dylibs/build/FBUsedFramework.framework.zip \
             --repo "$RELEASE_REPO" \
             --title "Easyfb ${APP_VERSION}" \
-            --notes "Easyfb ${APP_VERSION}. Production IPA: Facebook ${FB_VERSION} (${FB_BUILD}) with FBUsedFramework.framework (EasyFB + PiPFB + NotiFB). ${LOGGING_NOTE} Safe Mode is compiled out; EasyFB, PiPFB and NotiFB licenses apply. ${DUAL_OUT:+Easyfb Dual ($DUAL_OUT, bundle ID $DUAL_BUNDLE_ID) installs beside the original Facebook. }Sign before installing."
+            --notes "$NOTES"
           echo "Published $TAG as Easyfb ${APP_VERSION} (Facebook ${FB_VERSION})${DUAL_OUT:+, with $DUAL_OUT}"
+          for OLD in $OLD_TAGS; do
+            [ "$OLD" != "$TAG" ] || continue
+            gh release delete "$OLD" --repo "$RELEASE_REPO" --yes --cleanup-tag \
+              || echo "::warning::The older release $OLD could not be deleted; the repo serves $TAG (the newest) either way. Delete $OLD in $RELEASE_REPO by hand."
+          done
 
       - name: Record release version
         # The release is already published; a problem here only leaves the
@@ -520,12 +579,20 @@ jobs:
         continue-on-error: true
         env:
           WORKFLOW_UPDATE_TOKEN: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
           BRANCH: ${{ env.SOURCE_BRANCH }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The checkout keeps no credentials (persist-credentials: false): each fetch and push here names its token
+          # for that one command (git's GIT_CONFIG_* environment), and no token is written to .git/config.
+          TOKEN="$SOURCE_TOKEN"
+          authed() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" git "$@"
+          }
           record() {
-            git fetch --depth 1 origin "$BRANCH" && git checkout -B "$BRANCH" FETCH_HEAD
+            { authed fetch --depth 1 origin "$BRANCH" && git checkout -B "$BRANCH" FETCH_HEAD; } || return 1
             printf '%s\n' "$APP_VERSION" > ios_dylibs/PRODUCTION_VERSION
             git add ios_dylibs/PRODUCTION_VERSION
             if [ "$1" = "with-form" ]; then
@@ -543,19 +610,18 @@ jobs:
             fi
             git diff --cached --quiet && { echo "Version already recorded."; return 0; }
             git commit -q -m "ios_dylibs: production release ${APP_VERSION} [skip ci]"
-            git push -q origin "HEAD:$BRANCH"
+            authed push -q origin "HEAD:$BRANCH"
           }
           if [ -n "$WORKFLOW_UPDATE_TOKEN" ]; then
             # A token allowed to change workflow files: version file + the form's pre-filled number.
-            git config --unset-all http.https://github.com/.extraheader || true
-            git remote set-url origin "https://x-access-token:${WORKFLOW_UPDATE_TOKEN}@github.com/${SOURCE_REPO}.git"
+            TOKEN="$WORKFLOW_UPDATE_TOKEN"
             if record with-form || record with-form; then
               echo "Recorded ${APP_VERSION}; the version field now shows it."
               exit 0
             fi
             echo "::warning::Could not update the version field with WORKFLOW_UPDATE_TOKEN; recording the version file only."
             git reset -q --hard
-            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${SOURCE_REPO}.git"
+            TOKEN="$SOURCE_TOKEN"
           fi
           if record file-only || record file-only; then
             echo "Recorded ${APP_VERSION} in ios_dylibs/PRODUCTION_VERSION."

@@ -1,7 +1,17 @@
-name: FramePilot - iOS build and tests
+name: FramePilot - iOS IPA
 
-# Manual run only. In the runner repository the sources are checked out by name
-# (secret SOURCE_REPO_PAT). Builds are unsigned; no app binary is uploaded.
+# Builds FramePilot.ipa: an unsigned Release build for iPhone, with the widget, Lock Screen camera and
+# Watch app embedded. It is released in the source repository with the tag FramePilot-ios-build-<time>,
+# where WF Manager lists it, and the release of the run before is replaced. Sign the IPA before installing.
+#
+# Build only: no tests run here. The unit tests and the simulator UI tests run in Xcode
+# (framepilot/README.md).
+#
+# Where it runs: in the repository that holds the sources, or in a separate runner repository whose
+# logs are public. The sources are checked out from source_repo @ branch either way. The IPA goes to a
+# release in the source repository, never to this run's artifacts or log. The secret reaches only the
+# steps that use it, actions/checkout is pinned to a commit and leaves no credentials on disk, and the
+# inputs reach a script through the environment only.
 on:
   workflow_dispatch:
     inputs:
@@ -24,29 +34,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  build-ipa:
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - name: Resolve source target
+        # The runner may hand an input over as the raw rest of its default line, quotes and a comment
+        # with it: keep the value alone.
         env:
           SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo }}
           SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch }}
         run: |
-          # Inputs can arrive with quotes or a trailing comment; keep only the value.
-          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t"; }
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
           SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
           SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
           echo "SOURCE_REPO=${SOURCE_REPO:-supulvinod/pro-nxt}" >> "$GITHUB_ENV"
           echo "SOURCE_BRANCH=${SOURCE_BRANCH:-main}" >> "$GITHUB_ENV"
 
-      - name: Clone source repository
-        uses: actions/checkout@v4
+      - name: Checkout source repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ env.SOURCE_BRANCH }}
           token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          path: source
           fetch-depth: 1
+          persist-credentials: false
           sparse-checkout: |
             framepilot
 
@@ -55,47 +68,76 @@ jobs:
           XCODE="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)"
           if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE"; fi
           xcodebuild -version
+          echo "Building commit $(git -C source rev-parse HEAD)"
 
-      - name: Static checks
-        run: python3 framepilot/scripts/check_project.py
-
-      - name: FramePilotCore tests
-        run: swift test --package-path framepilot/FramePilotCore
-
-      - name: Pick an iPhone simulator
+      - name: Build (Release, iPhone, unsigned)
         run: |
-          UDID="$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devices = json.load(sys.stdin)["devices"]
-          phones = [d for runtime, items in devices.items() if "iOS" in runtime for d in items if d["name"].startswith("iPhone")]
-          print(phones[-1]["udid"] if phones else "")
-          ')"
-          test -n "$UDID" || { echo "::error::No iPhone simulator available"; exit 1; }
-          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
-
-      - name: Build for testing (simulator)
-        run: |
-          xcodebuild -project framepilot/FramePilot.xcodeproj -scheme FramePilot \
-            -destination "id=$SIM_UDID" -derivedDataPath build/dd \
-            CODE_SIGNING_ALLOWED=NO build-for-testing
-
-      - name: UI tests (simulated camera)
-        run: |
-          xcodebuild -project framepilot/FramePilot.xcodeproj -scheme FramePilot \
-            -destination "id=$SIM_UDID" -derivedDataPath build/dd \
-            -resultBundlePath build/FramePilotUITests.xcresult \
-            CODE_SIGNING_ALLOWED=NO test-without-building
-
-      - name: Release build for devices (unsigned)
-        run: |
-          xcodebuild -project framepilot/FramePilot.xcodeproj -scheme FramePilot -configuration Release \
+          # The run number becomes the build number, so each IPA is newer than the one before.
+          xcodebuild -project source/framepilot/FramePilot.xcodeproj -scheme FramePilot -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build/release \
-            CODE_SIGNING_ALLOWED=NO build
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 
-      - name: Upload test results
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: FramePilotUITests-xcresult
-          path: build/FramePilotUITests.xcresult
-          retention-days: 7
+      - name: Package IPA
+        run: |
+          APP="build/release/Build/Products/Release-iphoneos/FramePilot.app"
+          test -d "$APP" || { echo "::error::FramePilot.app was not built"; exit 1; }
+          echo "Embedded: $(cd "$APP" && ls -d PlugIns/*.appex Extensions/*.appex Watch/*.app 2>/dev/null | tr '\n' ' ')"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          ditto "$APP" build/ipa/Payload/FramePilot.app
+          # Library icon for sideloading tools.
+          cp source/framepilot/FramePilot/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png build/ipa/iTunesArtwork
+          (cd build/ipa && zip -qry ../FramePilot.ipa Payload iTunesArtwork)
+          ls -lh build/FramePilot.ipa
+
+      - name: Release in source repository
+        env:
+          PAT: ${{ secrets.SOURCE_REPO_PAT }}
+        run: |
+          if [ -z "$PAT" ]; then
+            echo "::error::Secret SOURCE_REPO_PAT is not set: it is needed to release the IPA in $SOURCE_REPO"
+            exit 1
+          fi
+          API="https://api.github.com/repos/${SOURCE_REPO}"
+          AUTH="Authorization: token ${PAT}"
+          TAG="FramePilot-ios-build-$(date -u +%Y%m%d-%H%M%S)"
+          SHA="$(git -C source rev-parse HEAD)"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/ipa/Payload/FramePilot.app/Info.plist)"
+          # WF Manager shows the first line of the body, and the commit from target_commitish.
+          SUBJECT="$(git -C source log -1 --format=%s)"
+          BODY="$(printf '%s\n\nFramePilot %s (build %s), unsigned IPA: sign it before installing.' "$SUBJECT" "$VERSION" "$GITHUB_RUN_NUMBER")"
+          PAYLOAD="$(jq -n --arg tag "$TAG" --arg sha "$SHA" --arg name "FramePilot iOS $VERSION ($GITHUB_RUN_NUMBER)" --arg body "$BODY" \
+            '{tag_name: $tag, target_commitish: $sha, name: $name, body: $body, draft: false, prerelease: false}')"
+
+          RELEASE="$(curl -s -X POST -H "$AUTH" -H "Accept: application/vnd.github.v3+json" "$API/releases" -d "$PAYLOAD")"
+          RELEASE_ID="$(echo "$RELEASE" | jq -r '.id // empty')"
+          UPLOAD_URL="$(echo "$RELEASE" | jq -r '.upload_url // empty' | sed 's/{.*}//')"
+          if [ -z "$RELEASE_ID" ] || [ -z "$UPLOAD_URL" ]; then
+            echo "::error::Could not create the release: $(echo "$RELEASE" | jq -r '.message // "no response"')"
+            exit 1
+          fi
+
+          ASSET="$(curl -s -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" \
+            "${UPLOAD_URL}?name=FramePilot.ipa" --data-binary @build/FramePilot.ipa)"
+          DOWNLOAD_URL="$(echo "$ASSET" | jq -r '.browser_download_url // empty')"
+          if [ -z "$DOWNLOAD_URL" ]; then
+            echo "::error::Could not upload FramePilot.ipa: $(echo "$ASSET" | jq -r '.message // "no response"')"
+            curl -s -o /dev/null -X DELETE -H "$AUTH" "$API/releases/$RELEASE_ID" || true
+            curl -s -o /dev/null -X DELETE -H "$AUTH" "$API/git/refs/tags/$TAG" || true
+            exit 1
+          fi
+          echo "Released $TAG: $DOWNLOAD_URL"
+
+          # Replace the releases of earlier runs (only after the new one is complete).
+          page=1
+          while :; do
+            LIST="$(curl -s -H "$AUTH" -H "Accept: application/vnd.github.v3+json" "$API/releases?per_page=100&page=$page")"
+            [ "$(echo "$LIST" | jq -r 'if type == "array" then length else 0 end')" -gt 0 ] || break
+            echo "$LIST" | jq -r --arg keep "$TAG" '.[] | select((.tag_name | startswith("FramePilot-ios-build-")) and .tag_name != $keep) | "\(.id) \(.tag_name)"' |
+              while read -r OLD_ID OLD_TAG; do
+                echo "Removing earlier release $OLD_TAG"
+                curl -s -o /dev/null -X DELETE -H "$AUTH" "$API/releases/$OLD_ID" || true
+                curl -s -o /dev/null -X DELETE -H "$AUTH" "$API/git/refs/tags/$OLD_TAG" || true
+              done
+            page=$((page + 1))
+          done

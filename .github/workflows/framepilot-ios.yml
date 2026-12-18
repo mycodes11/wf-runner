@@ -1,0 +1,101 @@
+name: FramePilot - iOS build and tests
+
+# Manual run only. In the runner repository the sources are checked out by name
+# (secret SOURCE_REPO_PAT). Builds are unsigned; no app binary is uploaded.
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: 'Source repo to clone'
+        required: false
+        default: 'supulvinod/pro-nxt'
+        type: string
+      branch:
+        description: 'Branch to build'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Resolve source target
+        env:
+          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo }}
+          SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch }}
+        run: |
+          # Inputs can arrive with quotes or a trailing comment; keep only the value.
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t"; }
+          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
+          echo "SOURCE_REPO=${SOURCE_REPO:-supulvinod/pro-nxt}" >> "$GITHUB_ENV"
+          echo "SOURCE_BRANCH=${SOURCE_BRANCH:-main}" >> "$GITHUB_ENV"
+
+      - name: Clone source repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          fetch-depth: 1
+          sparse-checkout: |
+            framepilot
+
+      - name: Select Xcode
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)"
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE"; fi
+          xcodebuild -version
+
+      - name: Static checks
+        run: python3 framepilot/scripts/check_project.py
+
+      - name: FramePilotCore tests
+        run: swift test --package-path framepilot/FramePilotCore
+
+      - name: Pick an iPhone simulator
+        run: |
+          UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          phones = [d for runtime, items in devices.items() if "iOS" in runtime for d in items if d["name"].startswith("iPhone")]
+          print(phones[-1]["udid"] if phones else "")
+          ')"
+          test -n "$UDID" || { echo "::error::No iPhone simulator available"; exit 1; }
+          echo "SIM_UDID=$UDID" >> "$GITHUB_ENV"
+
+      - name: Build for testing (simulator)
+        run: |
+          xcodebuild -project framepilot/FramePilot.xcodeproj -scheme FramePilot \
+            -destination "id=$SIM_UDID" -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO build-for-testing
+
+      - name: UI tests (simulated camera)
+        run: |
+          xcodebuild -project framepilot/FramePilot.xcodeproj -scheme FramePilot \
+            -destination "id=$SIM_UDID" -derivedDataPath build/dd \
+            -resultBundlePath build/FramePilotUITests.xcresult \
+            CODE_SIGNING_ALLOWED=NO test-without-building
+
+      - name: Release build for devices (unsigned)
+        run: |
+          xcodebuild -project framepilot/FramePilot.xcodeproj -scheme FramePilot -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/release \
+            CODE_SIGNING_ALLOWED=NO build
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FramePilotUITests-xcresult
+          path: build/FramePilotUITests.xcresult
+          retention-days: 7

@@ -440,6 +440,30 @@ jobs:
           otool -L "$NSHBIN" | grep -Fq '@loader_path/Frameworks/FBUsedFramework.framework/FBUsedFramework' || { echo "::error::FBSharedFramework does not load the nested FBUsedFramework"; otool -L "$NSHBIN" | tail -8; exit 1; }
           otool -L "$NFWBIN" | grep -Fq '@loader_path/slfix.dylib' || { echo "::error::the nested FBUsedFramework does not load the embedded slfix.dylib"; otool -L "$NFWBIN" | tail -8; exit 1; }
           echo "Repo build: FBUsedFramework + slfix nested inside FBSharedFramework; app load list still stock."
+          # Cut the sideload release over to OUR own shim (device-validated 2026-12-20, Facebook 589 — same-id and
+          # Dual both reached the feed and connected with no slfix). Drop the 3rd-party slfix the nest just embedded
+          # and, for a different-id build, arm NXTIdentityRebind. TestFlight keeps slfix (copied above at
+          # TESTFLIGHT_IPA, Apple-signed, not device-tested with our shim). make_own_shim_testbuild is the exact
+          # transform validated on Easyfb-1.0.53: it removes every slfix/asignpatch from the Payload and, when the
+          # installed id differs from the original, sets NXTIdentityRebind + NXTOriginalBundleIdentifier; a same-id
+          # build (com.facebook.Facebook) needs only the keychain + App Group halves, which auto-activate (slfix gone).
+          python3 ios_dylibs/scripts/make_own_shim_testbuild.py "$OUT" "$OUT"
+          if unzip -l "$OUT" | grep -qE 'Payload/.*(slfix|asignpatch)\.dylib$'; then echo "::error::the sideload release still ships a 3rd-party patch after the own-shim cutover"; unzip -l "$OUT" | grep -E 'slfix|asignpatch'; exit 1; fi
+          python3 - "$OUT" "$BUNDLE_ID" << 'PYEOF'
+          import plistlib, re, sys, zipfile
+          out, bundle_id = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out) as z:
+              name = next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              info = plistlib.loads(z.read(name))
+          original = info.get("AsignOriginalBundleIdentifier", "com.facebook.Facebook")
+          if bundle_id != original:
+              if info.get("NXTIdentityRebind") is not True or not info.get("NXTOriginalBundleIdentifier"):
+                  sys.exit(f"::error::different-id sideload build ({bundle_id} != {original}) is missing NXTIdentityRebind")
+              print(f"Sideload own-shim: slfix removed; identity rebind armed -> {info['NXTOriginalBundleIdentifier']}")
+          else:
+              print(f"Sideload own-shim: slfix removed; same-id ({bundle_id}) — keychain + App Group only, no rebind needed")
+          PYEOF
+          echo "Repo/sideload build runs our own shim (no 3rd-party slfix); FBUsedFramework still nested inside FBSharedFramework."
           echo "IPA_OUT=$OUT" >> "$GITHUB_ENV"
           ls -lh "$OUT"
 
@@ -455,10 +479,24 @@ jobs:
           fi
           DUAL_OUT="${IPA_OUT%.ipa}-Dual.ipa"
           python3 ios_dylibs/scripts/make_dual_ipa.py "$IPA_OUT" "$DUAL_OUT" "$DUAL_BUNDLE_ID"
-          # slfix still maps Facebook's original identity (login), and the nested layout is the repo build's.
+          # The Dual runs OUR own sideload shim, not 3rd-party slfix: make_dual_ipa removed slfix.dylib and armed
+          # NXTIdentityRebind. asign_identity --check still verifies the original-identity keys our rebind reads;
+          # then confirm slfix is gone and the flag is set. (make_dual_ipa's slfix removal is now a no-op — the
+          # sideload IPA_OUT it builds from already dropped slfix above — but it still arms the identity flag for the
+          # Dual's different id. Own-shim Dual + same-id both device-validated 2026-12-20; only TestFlight keeps slfix.)
           python3 ios_dylibs/scripts/asign_identity.py --check "$DUAL_OUT"
-          unzip -l "$DUAL_OUT" | grep -q 'Frameworks/FBSharedFramework.framework/Frameworks/FBUsedFramework.framework/slfix.dylib$' \
-            || { echo "::error::the Dual copy lost the nested framework"; exit 1; }
+          if unzip -l "$DUAL_OUT" | grep -qE 'Frameworks/.*/(slfix|asignpatch)\.dylib$'; then echo "::error::the Dual still ships slfix (the own-shim cutover removes it)"; exit 1; fi
+          python3 - "$DUAL_OUT" << 'PYEOF'
+          import plistlib, re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              name = next(n for n in z.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              info = plistlib.loads(z.read(name))
+          if info.get("NXTIdentityRebind") is not True:
+              sys.exit("::error::the Dual's Info.plist is missing NXTIdentityRebind = true (our identity rebind would not run)")
+          if not info.get("NXTOriginalBundleIdentifier"):
+              sys.exit("::error::the Dual's Info.plist is missing NXTOriginalBundleIdentifier (our rebind has no original id to map)")
+          print(f"Dual own-shim: slfix removed; NXTIdentityRebind armed; maps back to {info['NXTOriginalBundleIdentifier']}")
+          PYEOF
           echo "DUAL_OUT=$DUAL_OUT" >> "$GITHUB_ENV"
           ls -lh "$DUAL_OUT"
 

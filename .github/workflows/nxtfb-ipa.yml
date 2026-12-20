@@ -387,13 +387,13 @@ jobs:
           PYEOF
           otool -L "$RUNNER_TEMP/app-executable" | grep -F '@rpath/FBUsedFramework.framework/FBUsedFramework' \
             || { echo "::error::The app's executable does not load @rpath/FBUsedFramework.framework/FBUsedFramework"; otool -L "$RUNNER_TEMP/app-executable" | tail -5; exit 1; }
-          # Download Live Activity (Dynamic Island), named "Activity" so it blends with Facebook's own plugins.
-          python3 ios_dylibs/scripts/add_live_activity.py "$OUT" "$OUT" ios_dylibs/build/Activity.appex
-          unzip -l "$OUT" | grep -q 'PlugIns/Activity.appex/Activity$' || { echo "::error::Activity.appex missing from $OUT"; exit 1; }
-          # "Easyfb Links" Safari Web Extension, named "Safari": opens Facebook links from Safari in the app.
-          python3 ios_dylibs/scripts/add_safari_extension.py "$OUT" "$OUT" ios_dylibs/build/Safari.appex
-          for FILE in Safari manifest.json config.js content.js; do
-            unzip -l "$OUT" | grep -q "PlugIns/Safari.appex/$FILE\$" || { echo "::error::Safari.appex/$FILE missing from $OUT"; exit 1; }
+          # Download Live Activity (Dynamic Island), named "MediaWidgetExtension" so it blends with Facebook's own plugins.
+          python3 ios_dylibs/scripts/add_live_activity.py "$OUT" "$OUT" ios_dylibs/build/MediaWidgetExtension.appex
+          unzip -l "$OUT" | grep -q 'PlugIns/MediaWidgetExtension.appex/MediaWidgetExtension$' || { echo "::error::MediaWidgetExtension.appex missing from $OUT"; exit 1; }
+          # Links Safari Web Extension, named "LinksExtension": opens Facebook links from Safari in the app.
+          python3 ios_dylibs/scripts/add_safari_extension.py "$OUT" "$OUT" ios_dylibs/build/LinksExtension.appex
+          for FILE in LinksExtension manifest.json config.js content.js; do
+            unzip -l "$OUT" | grep -q "PlugIns/LinksExtension.appex/$FILE\$" || { echo "::error::LinksExtension.appex/$FILE missing from $OUT"; exit 1; }
           done
           # Relink so the app executable's dylib list looks stock, keeping a TestFlight-valid layout
           # (user request 2026-12-08 — nesting a framework / embedding a dylib is rejected by ASC):

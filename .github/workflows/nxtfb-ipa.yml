@@ -426,6 +426,16 @@ jobs:
           python3 ios_dylibs/scripts/asign_identity.py --check "$OUT"
           # TestFlight uploads THIS top-level IPA — App Store Connect rejects a nested framework / embedded dylib.
           cp "$OUT" "$RUNNER_TEMP/testflight-base.ipa"
+          # TestFlight also runs OUR own shim now (user choice 2026-12-20): drop slfix and arm NXTIdentityRebind,
+          # the same transform device-validated on the sideload builds. testflight-upload.sh re-signs this copy under
+          # the profile's own bundle id — a DIFFERENT id from com.facebook.Facebook — so at runtime the identity
+          # rebind maps back to com.facebook.Facebook, the different-id path the Dual own-shim validated on 589.
+          # make_own_shim_testbuild always sets the flag (the id is still com.facebook.Facebook here, before the
+          # re-sign), so it is already in place once the upload changes the id. The weak slfix load is left dangling
+          # (dyld skips a missing weak dylib; an LC_LOAD_WEAK_DYLIB may be absent, so App Store validation accepts
+          # it — watch the first upload to confirm).
+          python3 ios_dylibs/scripts/make_own_shim_testbuild.py "$RUNNER_TEMP/testflight-base.ipa" "$RUNNER_TEMP/testflight-base.ipa"
+          if unzip -l "$RUNNER_TEMP/testflight-base.ipa" | grep -qE 'Payload/.*(slfix|asignpatch)\.dylib$'; then echo "::error::the TestFlight IPA still ships a 3rd-party patch after the own-shim cutover"; unzip -l "$RUNNER_TEMP/testflight-base.ipa" | grep -E 'slfix|asignpatch'; exit 1; fi
           echo "TESTFLIGHT_IPA=$RUNNER_TEMP/testflight-base.ipa" >> "$GITHUB_ENV"
           # The repo/sideload release hides our framework nested inside FBSharedFramework (user request 2026-12-08).
           # Apple never validates a sideload IPA, so the nested shape TestFlight rejects is fine for the repo build.
@@ -442,8 +452,8 @@ jobs:
           echo "Repo build: FBUsedFramework + slfix nested inside FBSharedFramework; app load list still stock."
           # Cut the sideload release over to OUR own shim (device-validated 2026-12-20, Facebook 589 — same-id and
           # Dual both reached the feed and connected with no slfix). Drop the 3rd-party slfix the nest just embedded
-          # and, for a different-id build, arm NXTIdentityRebind. TestFlight keeps slfix (copied above at
-          # TESTFLIGHT_IPA, Apple-signed, not device-tested with our shim). make_own_shim_testbuild is the exact
+          # and, for a different-id build, arm NXTIdentityRebind. (TestFlight was cut over the same way above, before
+          # nesting — so no build ships slfix now.) make_own_shim_testbuild is the exact
           # transform validated on Easyfb-1.0.53: it removes every slfix/asignpatch from the Payload and, when the
           # installed id differs from the original, sets NXTIdentityRebind + NXTOriginalBundleIdentifier; a same-id
           # build (com.facebook.Facebook) needs only the keychain + App Group halves, which auto-activate (slfix gone).
@@ -483,7 +493,8 @@ jobs:
           # NXTIdentityRebind. asign_identity --check still verifies the original-identity keys our rebind reads;
           # then confirm slfix is gone and the flag is set. (make_dual_ipa's slfix removal is now a no-op — the
           # sideload IPA_OUT it builds from already dropped slfix above — but it still arms the identity flag for the
-          # Dual's different id. Own-shim Dual + same-id both device-validated 2026-12-20; only TestFlight keeps slfix.)
+          # Dual's different id. Own-shim Dual + same-id both device-validated 2026-12-20; no build ships slfix now,
+          # TestFlight included, after the 2026-12-20 cutover.)
           python3 ios_dylibs/scripts/asign_identity.py --check "$DUAL_OUT"
           if unzip -l "$DUAL_OUT" | grep -qE 'Frameworks/.*/(slfix|asignpatch)\.dylib$'; then echo "::error::the Dual still ships slfix (the own-shim cutover removes it)"; exit 1; fi
           python3 - "$DUAL_OUT" << 'PYEOF'

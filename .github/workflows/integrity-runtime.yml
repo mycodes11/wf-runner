@@ -1,0 +1,190 @@
+name: Integrity runtime test
+
+# Proves the anti-tamper actually DETECTS an injected tool/dylib at runtime, in a macOS environment —
+# not a static source guard, but src/FBIntegrity.h (the exact detection source compiled into every
+# build) compiled and executed against a real process: a clean baseline (no false positive), a
+# DYLD_INSERT_LIBRARIES injection, and a loaded `frida`-named dylib, in both the production
+# (silent-degrade) and sideload (hard-exit) channels. See ios_dylibs/tests/verify_integrity_runtime.js.
+#
+# Where it runs: in the repository that holds the sources, or in a separate runner repository that holds
+# only this file, whose logs are public. The sources are checked out from source_repo @ branch either way.
+# Security (as the dylib build workflows): the inputs reach a script through the environment only; the
+# checkout is pinned to a commit and leaves no credentials on disk; the log names the built commit by hash.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios_dylibs/src/FBIntegrity.h"
+      - "ios_dylibs/src/FBAntiDebug.h"
+      - "ios_dylibs/src/FBBuild.h"
+      - "ios_dylibs/tests/verify_integrity_runtime.js"
+      - "ios_dylibs/tests/verify_integrity.js"
+      - "ios_dylibs/tests/verify_antidebug.js"
+      - "ios_dylibs/tests/verify_ollvm.js"
+  repository_dispatch:
+    types: [test-integrity-runtime]
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Optional source repo containing ios_dylibs (owner/repo)"
+        required: false
+        default: "supulvinod/pro-nxt"
+        type: string
+      branch:
+        description: "Optional source branch"
+        required: false
+        default: "main"
+        type: string
+      ipa_url:
+        description: "Optional URL to a decrypted prod Facebook IPA — enables the real-artifact injection demo"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: integrity-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Resolve source target
+        # The inputs reach the script through the environment, never pasted into it by an expression (where a
+        # value would run as code). The value alone: the runner may hand a field over as the raw rest of its
+        # default line, quotes and a comment with it.
+        env:
+          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
+          SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
+        run: |
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
+          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
+          echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
+          echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
+          echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH"
+
+      - name: Checkout source repository
+        # Pinned to a commit (v4.4.0), not a tag that can move; the token is not left in source/.git/config.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          path: source
+          fetch-depth: 1
+          lfs: false
+          persist-credentials: false
+
+      - name: Resolve build root
+        run: |
+          if [ -d "source/ios_dylibs" ]; then
+            echo "BUILD_ROOT=source/ios_dylibs" >> "$GITHUB_ENV"
+          else
+            echo "::error::ios_dylibs directory not found in $SOURCE_REPO@$SOURCE_BRANCH"
+            exit 1
+          fi
+
+      - name: Show toolchain
+        run: |
+          sw_vers || true
+          clang --version | head -1
+          node --version
+
+      - name: Runtime integrity detection test
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: node tests/verify_integrity_runtime.js
+
+      - name: Static integrity source guards
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: |
+          node tests/verify_integrity.js
+          node tests/verify_antidebug.js
+          node tests/verify_ollvm.js
+
+  # Optional: inject a real 3rd-party dylib into the actual prod IPA and static-verify the injection
+  # landed. Runs only when an ipa_url is supplied (so the test job above always runs regardless). An
+  # iOS *device* binary cannot execute on a CI runner (Apple platform limit), so this demonstrates the
+  # injection vector on the real artifact; the runtime detect+prevent proof is the `test` job's host
+  # harness, which runs the identical FBIntegrity.h detection source.
+  inject-prod-ipa:
+    name: Inject a 3rd-party dylib into the real prod IPA (static-verify)
+    needs: test
+    if: ${{ (github.event.inputs.ipa_url || github.event.client_payload.ipa_url) != '' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Resolve inputs
+        # Inputs reach the shell only through the environment, never interpolated into a command by an
+        # expression (where a value would run as code). The IPA URL is used only as a wget argument.
+        env:
+          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
+          SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
+          IPA_URL_INPUT: ${{ github.event.inputs.ipa_url || github.event.client_payload.ipa_url }}
+        run: |
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
+          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"; [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"; [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
+          echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
+          echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
+          printf '%s' "$IPA_URL_INPUT" > ipa_url.txt
+
+      - name: Checkout source repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$XCODE_PATH" ] && sudo xcode-select -s "$XCODE_PATH" || true
+
+      - name: Download the prod IPA
+        run: |
+          URL="$(cat ipa_url.txt)"
+          wget "$URL" --no-verbose -O facebook.ipa
+          ft=$(file --mime-type -b facebook.ipa)
+          case "$ft" in application/x-ios-app|application/zip) ;; *) echo "::error::not an IPA ($ft)"; exit 1;; esac
+          echo "IPA ready ($(du -h facebook.ipa | cut -f1))"
+
+      - name: Install cyan (pyzule-rw)
+        run: |
+          brew install ldid
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+
+      - name: Build two 3rd-party test dylibs (known name + disguised)
+        run: |
+          printf 'int _probe_symbol = 0;\n' > p.c
+          clang -dynamiclib -x c p.c -o libfridaprobe.dylib        # known: the name carries 'frida'
+          clang -dynamiclib -x c p.c -o libAnalyticsHelper.dylib   # disguised: an innocuous name
+          ls -l libfridaprobe.dylib libAnalyticsHelper.dylib
+
+      - name: Inject them into the real prod IPA
+        run: |
+          cyan -i facebook.ipa -o injected.ipa -uwef libfridaprobe.dylib libAnalyticsHelper.dylib
+          echo "injected ($(du -h injected.ipa | cut -f1))"
+
+      - name: Static-verify the injection landed in the Facebook binary
+        run: |
+          unzip -q injected.ipa -d x
+          APP=$(ls -d x/Payload/*.app | head -1)
+          EXE=$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")
+          echo "main binary: $APP/$EXE"
+          otool -L "$APP/$EXE" | tee loadcmds.txt
+          grep -q 'libfridaprobe.dylib' loadcmds.txt || { echo "::error::frida-named dylib not injected"; exit 1; }
+          grep -q 'libAnalyticsHelper.dylib' loadcmds.txt || { echo "::error::disguised dylib not injected"; exit 1; }
+          echo "OK: both 3rd-party dylibs are now load commands of the REAL prod Facebook binary."
+          echo "Runtime detect+prevent of this injection is proven by the 'test' job (host harness, same"
+          echo "FBIntegrity.h source); the iOS device binary cannot be executed on a CI runner."

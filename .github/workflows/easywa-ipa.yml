@@ -1,0 +1,183 @@
+name: Build Easywa IPA
+
+# Easywa: the WhatsApp tweak (ios_dylibs/wa). Builds EasyWA.dylib and, when the WhatsApp base IPA is there, the
+# Easywa IPA: that WhatsApp with the dylib inside, under the bundle ID net.nxt.WhatsApp. Released in the source
+# repository (tag easywa-ipa-<time>; the release of the run before is replaced).
+#
+# The base: the newest .ipa of the release `easywa-base` in the source repository (a decrypted WhatsApp IPA,
+# uploaded by hand, once per WhatsApp version). Without it the run still builds and releases the dylib, and says so.
+#
+# Where it runs: in the repository that holds the sources, or in a separate runner repository that holds only
+# this file, whose logs are public. The sources are checked out from source_repo @ branch either way.
+# Security, as the other build workflows (ios_dylibs/PROJECT.md "Test-dylib workflows: the release hardening"):
+# each secret reaches only the steps that use it, never the whole job; actions/checkout is pinned to a commit and
+# leaves no credentials on disk; the inputs reach a script through the environment only; nothing built is left in
+# the run's artifacts or its log.
+
+on:
+  repository_dispatch:
+    types: [build-easywa-ipa]
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Optional source repo containing ios_dylibs (owner/repo)"
+        required: false
+        default: "supulvinod/pro-nxt"
+        type: string
+      branch:
+        description: "Optional source branch"
+        required: false
+        default: "main"
+        type: string
+      production:
+        description: "1 = a build for users (no Diagnostics screen, no log file); 0 = a test build"
+        required: false
+        default: "0"
+        type: string
+
+concurrency:
+  group: easywa-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Resolve source target
+        # The inputs reach the script through the environment, never pasted into it by an expression (where a
+        # value would run as code). The value alone: the runner may hand a field over as the raw rest of its
+        # default line, quotes and a comment with it.
+        env:
+          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
+          SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
+          PRODUCTION_INPUT: ${{ github.event.inputs.production || github.event.client_payload.production }}
+        run: |
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
+          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
+          case "$(clean "$PRODUCTION_INPUT")" in
+            1|true|yes) EASYWA_PRODUCTION=1 ;;
+            *) EASYWA_PRODUCTION=0 ;;
+          esac
+          echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
+          echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
+          echo "EASYWA_PRODUCTION=$EASYWA_PRODUCTION" >> "$GITHUB_ENV"
+          echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH (production=$EASYWA_PRODUCTION)"
+
+      - name: Checkout source repository
+        # Pinned to a commit (v4.4.0), not a tag that can move; the token is not left in source/.git/config,
+        # where every later step could read it.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          path: source
+          fetch-depth: 1
+          lfs: false
+          persist-credentials: false
+
+      - name: Resolve build root
+        run: |
+          if [ -d "source/ios_dylibs/wa" ]; then
+            echo "BUILD_ROOT=source/ios_dylibs" >> "$GITHUB_ENV"
+          else
+            echo "::error::ios_dylibs/wa not found in $SOURCE_REPO@$SOURCE_BRANCH"
+            exit 1
+          fi
+          echo "Building commit $(git -C source log -1 --format='%H')"
+
+      - name: Select Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XCODE_PATH" ]; then
+            echo "No Xcode found!"
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_PATH"
+          echo "Using: $(xcodebuild -version)"
+          echo "SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Build EasyWA dylib
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: |
+          python3 -m unittest wa/tests/test_make_ipa.py
+          chmod +x wa/scripts/build.sh
+          if [ "$EASYWA_PRODUCTION" = 1 ]; then ./wa/scripts/build.sh --production; else ./wa/scripts/build.sh; fi
+          test -f wa/build/EasyWA.dylib
+          EASYWA_VERSION="$(sed -n 's/^#define EWA_VERSION @"\(.*\)"$/\1/p' wa/src/EWABuild.h)"
+          [ -n "$EASYWA_VERSION" ] || { echo "::error::EWA_VERSION not found in wa/src/EWABuild.h"; exit 1; }
+          echo "EASYWA_VERSION=$EASYWA_VERSION" >> "$GITHUB_ENV"
+
+      - name: Fetch the WhatsApp base IPA
+        working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          # Reads the source repository's releases (the WhatsApp IPA).
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+        run: |
+          BASE_TAG="easywa-base"
+          # The newest .ipa in the release is the base, so a WhatsApp update is one upload.
+          ASSET=$(gh release view "$BASE_TAG" --repo "$SOURCE_REPO" --json assets \
+            --jq '[.assets[] | select(.name | endswith(".ipa"))] | sort_by(.createdAt) | last | .name // empty' 2>/dev/null || true)
+          if [ -z "$ASSET" ]; then
+            echo "::warning::Release '$BASE_TAG' of $SOURCE_REPO has no .ipa asset this run can read, so only EasyWA.dylib is released. Upload the decrypted WhatsApp IPA to that release to get the Easywa IPA."
+            echo "EASYWA_BASE=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "Downloading $ASSET from $BASE_TAG"
+          gh release download "$BASE_TAG" --repo "$SOURCE_REPO" --pattern "$ASSET" --output wa/build/base.ipa --clobber
+          echo "EASYWA_BASE=wa/build/base.ipa" >> "$GITHUB_ENV"
+
+      - name: Make the Easywa IPA
+        if: env.EASYWA_BASE != ''
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: |
+          # Every hook against this very base: a WhatsApp update that moved a method the tweak needs stops here.
+          python3 wa/tools/hook_preflight.py scan "$EASYWA_BASE"
+          WHATSAPP_VERSION="$(python3 -c 'import plistlib, re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as ipa:
+              name = next(n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              print(plistlib.loads(ipa.read(name)).get("CFBundleShortVersionString", "unknown"))' "$EASYWA_BASE")"
+          IPA_OUT="wa/build/Easywa-${EASYWA_VERSION}-WhatsApp-${WHATSAPP_VERSION}.ipa"
+          python3 wa/scripts/make_ipa.py "$EASYWA_BASE" wa/build/EasyWA.dylib "$IPA_OUT"
+          python3 wa/scripts/make_ipa.py --check "$IPA_OUT"
+          rm -f "$EASYWA_BASE"
+          ls -lh "$IPA_OUT"
+          echo "EASYWA_IPA=$IPA_OUT" >> "$GITHUB_ENV"
+          echo "WHATSAPP_VERSION=$WHATSAPP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Create release in source repository
+        working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+        run: |
+          TAG="easywa-ipa-$(date +%Y%m%d-%H%M%S)"
+          OLD_TAGS="$(gh release list --repo "$SOURCE_REPO" --limit 200 --json tagName --jq '.[].tagName' | grep '^easywa-ipa-' || true)"
+          if [ "$EASYWA_PRODUCTION" = 1 ]; then KIND="Build for users"; else KIND="Test build (Diagnostics screen and log file)"; fi
+          FILES=(wa/build/EasyWA.dylib)
+          if [ -n "${EASYWA_IPA:-}" ]; then
+            FILES+=("$EASYWA_IPA")
+            WHAT="WhatsApp ${WHATSAPP_VERSION} with EasyWA.dylib, bundle ID net.nxt.WhatsApp. Not signed: sign it when you install it (Feather, ESign, AltStore, Sideloadly)."
+          else
+            WHAT="EasyWA.dylib only: the release easywa-base has no WhatsApp IPA to put it in."
+          fi
+          SHA_LINES="$(for FILE in "${FILES[@]}"; do printf -- '- %s: %s\n' "$(basename "$FILE")" "$(shasum -a 256 "$FILE" | cut -d' ' -f1)"; done)"
+          gh release create "$TAG" "${FILES[@]}" \
+            --repo "$SOURCE_REPO" \
+            --title "Easywa ${EASYWA_VERSION}" \
+            --notes "Easywa ${EASYWA_VERSION}. ${KIND}. ${WHAT}
+
+          SHA-256:
+          ${SHA_LINES}"
+          echo "Published $TAG"
+          for OLD in $OLD_TAGS; do
+            [ "$OLD" != "$TAG" ] || continue
+            gh release delete "$OLD" --repo "$SOURCE_REPO" --yes --cleanup-tag \
+              || echo "::warning::The older release $OLD could not be deleted. Delete it in $SOURCE_REPO by hand."
+          done

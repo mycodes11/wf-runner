@@ -1,0 +1,334 @@
+name: Build NXTWA production IPA
+
+# Production Easywa, built like NXTFB production (nxtfb-ipa.yml) but for WhatsApp and without TestFlight.
+# One run makes a build for users, numbered by itself as Easyfb's releases are:
+#   * the current release is ios_dylibs/wa/PRODUCTION_VERSION in the source repository; a run without a version
+#     releases that + 0.0.1 (a higher number typed in is used as typed; the first release is 1.0.0), and the run
+#     writes the new number back (wa/tools/release_version.py).
+#   * two IPAs come out of each run, as NXTFB's do:
+#       - the main IPA keeps WhatsApp's own bundle ID (net.whatsapp.WhatsApp): a signer or jailbroken install
+#         replaces the App Store WhatsApp with it.
+#       - the Dual copy has its own bundle ID (net.nxt.WhatsApp): it installs beside the original WhatsApp.
+#   * published in the release repository (nxtwizard/nxtfb, beside Easyfb's, tag nxtwa-ipa-<time>), where the
+#     licensing service reads the newest nxtwa-ipa- release for the tweak's update check (licensing/functions,
+#     repo.mjs WA_RELEASE_PREFIX). Each IPA has a <same name>.json beside it (version, What's New, SHA-256).
+#     Publishing needs NXTWIZARD_RELEASES_TOKEN, a fine-grained token of the nxtwizard account scoped to
+#     nxtwizard/nxtfb — the same secret NXTFB uses.
+#
+# Test builds have their own workflow (easywa-ipa.yml): a Diagnostics screen and a log file, no release number,
+# released in the source repository (tag easywa-ipa-<time>). This workflow is production only.
+#
+# The base: the newest .ipa of the release `easywa-base` in the source repository (a decrypted WhatsApp IPA,
+# uploaded by hand, once per WhatsApp version — the portal's Administration page can replace it). A production
+# run stops if it is missing: a release without the IPA is no update.
+#
+# Logging: NXTFB's production build turns its logs on or off from the portal's release switch
+# (tweakConfig/logging/release). Easywa's own switch (tweakConfig/logging/releaseEasywa) is read here and passed to
+# the build (EWA_PRODUCTION_LOGGING). On, the release keeps its sealed log (EWALogLine), its templates coded
+# through the portal codebook (scripts/log_codebook.mjs --easywa) so none ships readable; off, all logging is
+# compiled out. Either way build.sh --production searches the binary for leaked log text and fails on any.
+#
+# Where it runs: in the repository that holds the sources, or in a separate runner repository that holds only
+# this file, whose logs are public. The sources are checked out from source_repo @ branch either way. Security,
+# as the other build workflows (ios_dylibs/PROJECT.md "Test-dylib workflows: the release hardening"): each secret
+# reaches only the steps that use it, never the whole job; actions/checkout is pinned to a commit and leaves no
+# credentials on disk; the inputs reach a script through the environment only; nothing built is left in the run's
+# artifacts or its log.
+
+on:
+  repository_dispatch:
+    types: [build-nxtwa-ipa]
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Optional source repo containing ios_dylibs (owner/repo)"
+        required: false
+        default: "supulvinod/pro-nxt"
+        type: string
+      branch:
+        description: "Optional source branch"
+        required: false
+        default: "main"
+        type: string
+      version:
+        description: "Empty = the next version (current + 0.0.1). A higher number is used as typed."
+        required: false
+        default: ""
+        type: string
+      whats_new:
+        description: "What's New, one change per line (empty = bug fixes and improvements)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: nxtwa-ipa-build
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Resolve source target
+        # The inputs reach the script through the environment, never pasted into it by an expression (where a
+        # value would run as code). The value alone: the runner may hand a field over as the raw rest of its
+        # default line, quotes and a comment with it.
+        env:
+          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
+          SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
+          PUBLISH_TOKEN_SET: ${{ secrets.NXTWIZARD_RELEASES_TOKEN != '' }}
+        run: |
+          clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
+          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
+          echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
+          echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
+          echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH (production)"
+          if [ "$PUBLISH_TOKEN_SET" != "true" ]; then
+            echo "::error::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions): the IPA would be built but could not be published. Add it, as NXTFB needs it."
+            exit 1
+          fi
+
+      - name: Checkout source repository
+        # Pinned to a commit (v4.4.0), not a tag that can move; the token is not left in source/.git/config,
+        # where every later step could read it.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          path: source
+          fetch-depth: 1
+          lfs: false
+          persist-credentials: false
+
+      - name: Resolve build root
+        run: |
+          if [ -d "source/ios_dylibs/wa" ]; then
+            echo "BUILD_ROOT=source/ios_dylibs" >> "$GITHUB_ENV"
+          else
+            echo "::error::ios_dylibs/wa not found in $SOURCE_REPO@$SOURCE_BRANCH"
+            exit 1
+          fi
+          echo "Building commit $(git -C source log -1 --format='%H')"
+
+      - name: Check release version
+        # This production run's number: the current release (wa/PRODUCTION_VERSION) + 0.0.1, or a higher number
+        # typed in. The first release is 1.0.0.
+        working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          RELEASE_VERSION_INPUT: ${{ github.event.inputs.version || github.event.client_payload.version }}
+        run: |
+          python3 -m unittest wa/tests/test_release_version.py
+          python3 wa/tools/release_version.py next --typed "$RELEASE_VERSION_INPUT" --github-env "$GITHUB_ENV" > version.txt
+          echo "EASYWA_LABEL=$(tail -1 version.txt)" >> "$GITHUB_ENV"
+          rm -f version.txt
+
+      - name: Read the release logging switch
+        # Easywa's own switch, beside Easyfb's (tweakConfig/logging/release): the portal mirrors the Administration
+        # choice here. It is passed to the build (EWA_PRODUCTION_LOGGING): on, the release keeps its sealed log
+        # (EWALogLine; the templates are coded through the portal codebook, scripts/log_codebook.mjs --easywa, so
+        # none ships readable); off, all logging is compiled out (build.sh --production verifies the binary carries
+        # no log either way). Never set, or unreadable: treated as on, so nothing is lost by a missing switch.
+        env:
+          LOGGING_SWITCH_URL: https://spacenxt-app-default-rtdb.firebaseio.com/tweakConfig/logging/releaseEasywa.json
+        run: |
+          VALUE="$(curl -fsS --max-time 20 "$LOGGING_SWITCH_URL" 2>/dev/null || true)"
+          case "$VALUE" in
+            false) NXTWA_LOGGING=0; echo "::notice::Logging switch: off (the portal's Easywa release switch) — this release is built with logging compiled out." ;;
+            true|null|"") NXTWA_LOGGING=1; echo "::notice::Logging switch: on (or not set) — this release keeps its sealed, coded log." ;;
+            *) NXTWA_LOGGING=1; echo "::warning::Logging switch answer '${VALUE}' not understood; treating it as on." ;;
+          esac
+          echo "NXTWA_LOGGING=$NXTWA_LOGGING" >> "$GITHUB_ENV"
+
+      - name: Select Xcode
+        run: |
+          XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XCODE_PATH" ]; then
+            echo "No Xcode found!"
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_PATH"
+          echo "Using: $(xcodebuild -version)"
+          echo "SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Build EasyWA dylib
+        working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          # Secret-salt for the class-name tokens (un-guessable): every ObjC class is renamed to an opaque
+          # token in the shipped dylib, keyed by this secret, exactly as the Facebook build does. The same
+          # value is set in nxtfb-ipa.yml's build job; Easywa shares the one licence transport contract, so a
+          # mismatch would break account pairing. Required for --production (the build fails loudly if unset).
+          FB_CLASS_SECRET: ${{ secrets.FB_CLASS_SECRET }}
+        run: |
+          python3 -m unittest wa/tests/test_make_ipa.py
+          chmod +x wa/scripts/build.sh
+          # --production seals a throwaway mirror (log templates coded, protocol names in codes, runtime-lookup
+          # names hidden, class names renamed to opaque tokens) and, after the link, searches the binary for
+          # anything that leaked. EWA_PRODUCTION_LOGGING comes from the portal's release switch (above).
+          EWA_RELEASE_VERSION="$EASYWA_VERSION" EWA_PRODUCTION_LOGGING="${NXTWA_LOGGING:-1}" ./wa/scripts/build.sh --production
+          test -f wa/build/EasyWA.dylib
+
+      - name: Fetch the WhatsApp base IPA
+        working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          # Reads the source repository's releases (the WhatsApp IPA).
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+        run: |
+          BASE_TAG="easywa-base"
+          # The newest .ipa in the release is the base, so a WhatsApp update is one upload.
+          ASSET=$(gh release view "$BASE_TAG" --repo "$SOURCE_REPO" --json assets \
+            --jq '[.assets[] | select(.name | endswith(".ipa"))] | sort_by(.createdAt) | last | .name // empty' 2>/dev/null || true)
+          if [ -z "$ASSET" ]; then
+            echo "::error::Release '$BASE_TAG' of $SOURCE_REPO has no .ipa asset this run can read. A production release needs the WhatsApp IPA: upload the decrypted WhatsApp IPA to that release (the portal's Administration page can do it)."
+            exit 1
+          fi
+          echo "Downloading $ASSET from $BASE_TAG"
+          gh release download "$BASE_TAG" --repo "$SOURCE_REPO" --pattern "$ASSET" --output wa/build/base.ipa --clobber
+          echo "EASYWA_BASE=wa/build/base.ipa" >> "$GITHUB_ENV"
+
+      - name: Make the Easywa IPAs (main and Dual)
+        working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          WHATS_NEW_INPUT: ${{ github.event.inputs.whats_new || github.event.client_payload.whats_new || '' }}
+        run: |
+          # Every hook against this very base: a WhatsApp update that moved a method the tweak needs stops here.
+          python3 wa/tools/hook_preflight.py scan "$EASYWA_BASE"
+          WHATSAPP_VERSION="$(python3 -c 'import plistlib, re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as ipa:
+              name = next(n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              print(plistlib.loads(ipa.read(name)).get("CFBundleShortVersionString", "unknown"))' "$EASYWA_BASE")"
+          echo "WHATSAPP_VERSION=$WHATSAPP_VERSION" >> "$GITHUB_ENV"
+
+          # The metadata the update check reads (licensing/functions/repo.mjs reads <IPA name>.json).
+          write_meta() {
+            IPA="$1"; META="${IPA%.ipa}.json"
+            WHATSAPP_VERSION="$WHATSAPP_VERSION" python3 - "$IPA" "$META" << 'PYEOF'
+          import hashlib, json, os, plistlib, re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as ipa:
+              name = next(n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+              info = plistlib.loads(ipa.read(name))
+          digest = hashlib.sha256()
+          with open(sys.argv[1], "rb") as ipa:
+              for block in iter(lambda: ipa.read(1 << 20), b""):
+                  digest.update(block)
+          # A field handed over as a pair of quotes with nothing in it is an empty field.
+          lines = [l.strip().strip("\"'").lstrip("-").strip() for l in os.environ.get("WHATS_NEW_INPUT", "").splitlines()]
+          lines = [l for l in lines if l] or ["Bug fixes and performance improvements."]
+          meta = {
+              "version": os.environ["EASYWA_VERSION"],
+              "whatsappVersion": os.environ.get("WHATSAPP_VERSION", ""),
+              "whatsNew": "This update contains the following changes:\n\n" + "\n".join(f"- {l}" for l in lines),
+              "minOSVersion": info.get("MinimumOSVersion", ""),
+              "bundleIdentifier": info.get("CFBundleIdentifier", ""),
+              # Whether this build keeps its sealed log, from the portal's release switch (NXTWA_LOGGING).
+              "logging": os.environ.get("NXTWA_LOGGING", "1") == "1",
+              "sha256": digest.hexdigest(),
+          }
+          json.dump(meta, open(sys.argv[2], "w"), indent=2)
+          print(f"Easywa {meta['version']} for WhatsApp {meta['whatsappVersion']}, iOS {meta['minOSVersion']}+, id {meta['bundleIdentifier']}, SHA-256 {meta['sha256']}")
+          PYEOF
+          }
+
+          # Main: WhatsApp's own bundle ID (replaces the App Store WhatsApp).
+          MAIN_OUT="wa/build/Easywa-${EASYWA_LABEL}-WhatsApp-${WHATSAPP_VERSION}.ipa"
+          python3 wa/scripts/make_ipa.py "$EASYWA_BASE" wa/build/EasyWA.dylib "$MAIN_OUT" --bundle-id net.whatsapp.WhatsApp
+          python3 wa/scripts/make_ipa.py --check "$MAIN_OUT" --bundle-id net.whatsapp.WhatsApp
+          write_meta "$MAIN_OUT"
+          echo "EASYWA_IPA=$MAIN_OUT" >> "$GITHUB_ENV"
+          echo "EASYWA_META=${MAIN_OUT%.ipa}.json" >> "$GITHUB_ENV"
+
+          # Dual: its own bundle ID (installs beside the original WhatsApp).
+          DUAL_OUT="${MAIN_OUT%.ipa}-Dual.ipa"
+          python3 wa/scripts/make_ipa.py "$EASYWA_BASE" wa/build/EasyWA.dylib "$DUAL_OUT" --bundle-id net.nxt.WhatsApp
+          python3 wa/scripts/make_ipa.py --check "$DUAL_OUT" --bundle-id net.nxt.WhatsApp
+          write_meta "$DUAL_OUT"
+          echo "EASYWA_DUAL=$DUAL_OUT" >> "$GITHUB_ENV"
+          echo "EASYWA_DUAL_META=${DUAL_OUT%.ipa}.json" >> "$GITHUB_ENV"
+
+          rm -f "$EASYWA_BASE"
+          ls -lh "$MAIN_OUT" "$DUAL_OUT"
+
+      - name: Publish production release
+        # Published as the nxtwizard account, beside Easyfb's releases; NXTWIZARD_RELEASES_TOKEN is a fine-grained
+        # token from that account scoped to nxtwizard/nxtfb. The service reads the newest nxtwa-ipa- release there
+        # for the tweak's update check.
+        working-directory: ${{ env.BUILD_ROOT }}
+        env:
+          GH_TOKEN: ${{ secrets.NXTWIZARD_RELEASES_TOKEN }}
+          RELEASE_REPO: nxtwizard/nxtfb
+        run: |
+          TAG="nxtwa-ipa-$(date +%Y%m%d-%H%M%S)"
+          # The releases this one replaces, listed now and deleted only once it is published: the update check
+          # reads the newest release, so the current one stays until a complete new one is up.
+          OLD_TAGS="$(gh release list --repo "$RELEASE_REPO" --limit 200 --json tagName --jq '.[].tagName' | grep '^nxtwa-ipa-' || true)"
+          FILES=("$EASYWA_IPA" "$EASYWA_META" "$EASYWA_DUAL" "$EASYWA_DUAL_META" wa/build/EasyWA.dylib)
+          SHA_LINES="$(for FILE in "$EASYWA_IPA" "$EASYWA_DUAL" wa/build/EasyWA.dylib; do printf -- '- %s: %s\n' "$(basename "$FILE")" "$(shasum -a 256 "$FILE" | cut -d' ' -f1)"; done)"
+          LOG_LINE=$([ "${NXTWA_LOGGING:-1}" = 1 ] && echo "on (sealed, coded)" || echo "off")
+          gh release create "$TAG" "${FILES[@]}" \
+            --repo "$RELEASE_REPO" \
+            --title "Easywa ${EASYWA_VERSION}" \
+            --notes "Easywa ${EASYWA_VERSION}. Production build: WhatsApp ${WHATSAPP_VERSION} with EasyWA.dylib.
+          - Main IPA: bundle ID net.whatsapp.WhatsApp (replaces the App Store WhatsApp).
+          - Dual copy: bundle ID net.nxt.WhatsApp (installs beside the original WhatsApp).
+          Not signed: sign it when you install it (Feather, ESign, AltStore, Sideloadly). Logging switch: ${LOG_LINE}.
+
+          SHA-256:
+          ${SHA_LINES}"
+          echo "Published $TAG as Easywa ${EASYWA_VERSION} (WhatsApp ${WHATSAPP_VERSION})"
+          for OLD in $OLD_TAGS; do
+            [ "$OLD" != "$TAG" ] || continue
+            gh release delete "$OLD" --repo "$RELEASE_REPO" --yes --cleanup-tag \
+              || echo "::warning::The older release $OLD could not be deleted; the update check reads $TAG (the newest) either way. Delete $OLD in $RELEASE_REPO by hand."
+          done
+
+      - name: Record release version
+        # The release is already published; a problem here only leaves the version file behind and is reported
+        # as a warning.
+        continue-on-error: true
+        working-directory: source
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
+          BRANCH: ${{ env.SOURCE_BRANCH }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The checkout keeps no credentials (persist-credentials: false): each fetch and push here names its token
+          # for that one command (git's GIT_CONFIG_* environment), and no token is written to .git/config.
+          authed() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SOURCE_TOKEN" | base64 | tr -d '\n')" git "$@"
+          }
+          record() {
+            { authed fetch --depth 1 origin "$BRANCH" && git checkout -B "$BRANCH" FETCH_HEAD; } || return 1
+            python3 ios_dylibs/wa/tools/release_version.py record "$EASYWA_VERSION" || return 1
+            git add ios_dylibs/wa/PRODUCTION_VERSION
+            git diff --cached --quiet && { echo "Version already recorded."; return 0; }
+            git commit -q -m "ios_dylibs: Easywa production release ${EASYWA_VERSION} [skip ci]"
+            authed push -q origin "HEAD:$BRANCH"
+          }
+          if record || record; then
+            echo "Recorded ${EASYWA_VERSION} in ios_dylibs/wa/PRODUCTION_VERSION."
+          else
+            echo "::warning::Released ${EASYWA_VERSION}, but ios_dylibs/wa/PRODUCTION_VERSION could not be updated. Set it to ${EASYWA_VERSION} by hand."
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Easywa production build"
+            echo ""
+            echo "- Version: ${EASYWA_VERSION:-(not resolved)}"
+            echo "- WhatsApp base: ${WHATSAPP_VERSION:-(not read)}"
+            echo "- Main IPA: ${EASYWA_IPA:-not made} (net.whatsapp.WhatsApp — replaces the original; same-id install not yet device-validated)"
+            echo "- Dual copy: ${EASYWA_DUAL:-not made} (net.nxt.WhatsApp — installs beside the original)"
+            echo "- Logging: $([ "${NXTWA_LOGGING:-1}" = 1 ] && echo "on (sealed, templates coded through the portal codebook)" || echo "off (compiled out)")"
+            echo "- Published to: nxtwizard/nxtfb, tag nxtwa-ipa-<time>"
+          } >> "$GITHUB_STEP_SUMMARY"

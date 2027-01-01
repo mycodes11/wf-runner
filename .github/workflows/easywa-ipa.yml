@@ -131,6 +131,8 @@ jobs:
         run: |
           # Every hook against this very base: a WhatsApp update that moved a method the tweak needs stops here.
           python3 wa/tools/hook_preflight.py scan "$EASYWA_BASE"
+          # The base is a clean WhatsApp IPA: no decrypt-tool injection, no jailbreak tweak loader, no Easywa.
+          python3 wa/scripts/vet_ipa.py base "$EASYWA_BASE"
           WHATSAPP_VERSION="$(python3 -c 'import plistlib, re, sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as ipa:
               name = next(n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
@@ -138,6 +140,7 @@ jobs:
           IPA_OUT="wa/build/Easywa-test-WhatsApp-${WHATSAPP_VERSION}.ipa"
           python3 wa/scripts/make_ipa.py "$EASYWA_BASE" wa/build/EasyWA.dylib "$IPA_OUT"
           python3 wa/scripts/make_ipa.py --check "$IPA_OUT"
+          python3 wa/scripts/vet_ipa.py release "$EASYWA_BASE" "$IPA_OUT"
           rm -f "$EASYWA_BASE"
           ls -lh "$IPA_OUT"
           echo "EASYWA_IPA=$IPA_OUT" >> "$GITHUB_ENV"

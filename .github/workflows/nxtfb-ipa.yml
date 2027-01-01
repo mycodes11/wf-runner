@@ -1,18 +1,20 @@
 name: Build NXTFB production IPA
 
 # Production: NXTFB as one framework named FBUsedFramework.framework (EasyFB + PiPFB + NotiFB, logging as the portal's
-# release switch says: on, as in test builds; off, compiled out. Safe Mode compiled out; Frameworks/FBUsedFramework.framework in the app, no loose dylib) injected into the newest Facebook IPA attached to the
-# `fbn-ipa-latest` release. Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
+# release switch says: on, as in test builds; off, compiled out. Safe Mode compiled out; Frameworks/FBUsedFramework.framework in the app, no loose dylib) injected into the decrypted
+# Facebook IPA in use in the portal (Administration > Base IPAs). Built from the same sources as the EasyFB/PiPFB/NotiFB test dylibs
 # (FB_PRODUCTION build of the same files). Any decrypted Facebook IPA can be the base: the signing-compatibility
 # patch (slfix.dylib) comes from the repo, not from the base (user request 2026-12-08).
 #
 # Where it runs: in the repository that holds the sources, or in a separate
 # runner repository that holds only this file (as the test dylib workflows do).
-# The sources are always checked out from `source_repo` @ `branch`, with the
-# secret SOURCE_REPO_PAT where the built-in token cannot read that repository;
-# the Facebook IPA is read from that repository's releases, and the released
-# version is recorded there. Publishing needs NXTWIZARD_RELEASES_TOKEN in the
-# repository the run is started in.
+# There the secret SOURCE_REPO names the repository with the sources and
+# RELEASE_REPO the one the releases go to: this file is public there and names
+# neither, and a log shows a secret as ***. The sources are checked out @ `branch`,
+# with the secret SOURCE_REPO_PAT where the built-in token cannot read them, and
+# the released version is recorded there. The Facebook IPA is fetched with a pass
+# GitHub signs for the run (ios_dylibs/scripts/fetch_base.py). Publishing needs
+# NXTWIZARD_RELEASES_TOKEN in the repository the run is started in.
 #
 # Release security (review of 2026-12-13, ios_dylibs/PROJECT.md "Repo release: security review"): the runner
 # repository is public, so its logs are too. Each secret reaches only the steps that use it; third-party code is
@@ -65,11 +67,6 @@ on:
         required: false
         default: false
         type: boolean
-      ipa_tag:
-        description: "Release tag holding the decrypted Facebook IPA"
-        required: false
-        default: "fbn-ipa-latest"
-        type: string
       display_name:
         description: "App display name"
         required: false
@@ -81,9 +78,9 @@ on:
         default: "com.facebook.Facebook"
         type: string
       source_repo:
-        description: "Source repo containing ios_dylibs (owner/repo)"
+        description: "Another source repo containing ios_dylibs (owner/repo). Empty = the one in the secret SOURCE_REPO."
         required: false
-        default: "supulvinod/pro-nxt"
+        default: ""
         type: string
       branch:
         description: "Source branch"
@@ -93,6 +90,9 @@ on:
 
 permissions:
   contents: write
+  # The pass the base IPA is fetched with (ios_dylibs/scripts/fetch_base.py): GitHub signs it for this run, so no key
+  # to where the bases are is kept in this repository.
+  id-token: write
   actions: read
 
 jobs:
@@ -104,11 +104,10 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     # Secrets are handed to the steps that use them, never to the whole job (repo release security review,
-    # 2026-12-13, ios_dylibs/PROJECT.md): the source repository's token to the checkout, the Facebook IPA's
-    # download and the version record; FB_CLASS_SECRET to the build. The steps that run third-party tools
+    # 2026-12-13, ios_dylibs/PROJECT.md): the source repository's token to the checkout and the version
+    # record; FB_CLASS_SECRET to the build. The steps that run third-party tools
     # (cyan, ldid) see neither, and the checkout keeps no credentials on disk.
     env:
-      IPA_TAG: ${{ inputs.ipa_tag || 'fbn-ipa-latest' }}
       DISPLAY_NAME: ${{ inputs.display_name || 'Facebook' }}
       BUNDLE_ID: ${{ inputs.bundle_id || 'com.facebook.Facebook' }}
       # The Dual copy's bundle ID (user request 2026-12-09): installs beside the original Facebook.
@@ -122,6 +121,8 @@ jobs:
         # file, checked that repository out, and found no ios_dylibs to build.
         env:
           PUBLISH_TOKEN_SET: ${{ secrets.NXTWIZARD_RELEASES_TOKEN != '' }}
+          RELEASE_REPO_SET: ${{ secrets.RELEASE_REPO != '' }}
+          SOURCE_REPO_SECRET: ${{ secrets.SOURCE_REPO }}
           SOURCE_REPO_INPUT: ${{ inputs.source_repo }}
           SOURCE_BRANCH_INPUT: ${{ inputs.branch }}
         run: |
@@ -129,13 +130,18 @@ jobs:
           clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t"; }
           SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
           SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
-          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          # Where the sources are is not written here: this file is public where the builds run.
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="$(clean "${SOURCE_REPO_SECRET:-$GITHUB_REPOSITORY}")"
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
           echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
           echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
           echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH (run in $GITHUB_REPOSITORY)"
           if [ "$PUBLISH_TOKEN_SET" != "true" ]; then
             echo "::warning::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY: the IPA will be built but cannot be published. Add it under Settings > Secrets and variables > Actions of $GITHUB_REPOSITORY."
+          fi
+          if [ "$RELEASE_REPO_SET" != "true" ]; then
+            echo "::error::The secret RELEASE_REPO is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions). It names the repository the releases go to (owner/repo)."
+            exit 1
           fi
           # TestFlight only when this run asks for it (user request 2026-12-06: off by default). The field may arrive
           # as the raw rest of its default line, so only an explicit yes counts.
@@ -169,7 +175,7 @@ jobs:
       - name: Check sources
         run: |
           if [ ! -d ios_dylibs/scripts ]; then
-            echo "::error::ios_dylibs was not found in $SOURCE_REPO@$SOURCE_BRANCH. Repository root:"
+            echo "::error::ios_dylibs was not found in $SOURCE_REPO@$SOURCE_BRANCH. In a repository that holds only this file, the secret SOURCE_REPO names the one with the sources (owner/repo). Repository root:"
             ls -la
             exit 1
           fi
@@ -294,20 +300,8 @@ jobs:
           ls -lh build/FBUsedFramework.framework.zip
 
       - name: Fetch Facebook IPA
-        env:
-          # Reads the source repository's releases (the Facebook IPA).
-          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
         run: |
-          # The newest .ipa in the release is the base (user request 2026-12-08: the latest IPA for every
-          # build), so a Facebook update is one upload; an older one left beside it is ignored.
-          ASSET=$(gh release view "$IPA_TAG" --repo "$SOURCE_REPO" --json assets \
-            --jq '[.assets[] | select(.name | endswith(".ipa"))] | sort_by(.createdAt) | last | .name // empty' || true)
-          if [ -z "$ASSET" ]; then
-            echo "::error::Release '$IPA_TAG' of $SOURCE_REPO has no .ipa asset that this run can read. Upload the decrypted Facebook IPA to that release; in a runner repository the secret SOURCE_REPO_PAT must be able to read $SOURCE_REPO."
-            exit 1
-          fi
-          echo "Downloading $ASSET from $IPA_TAG"
-          gh release download "$IPA_TAG" --repo "$SOURCE_REPO" --pattern "$ASSET" --output facebook.ipa --clobber
+          python3 ios_dylibs/scripts/fetch_base.py facebook facebook.ipa
           python3 - << 'PYEOF'
           import os, plistlib, re, zipfile
           with zipfile.ZipFile("facebook.ipa") as ipa:
@@ -327,9 +321,7 @@ jobs:
           # Facebook's own app, frameworks and extensions (and AppAssassin's patch, which the build replaces) pass.
           python3 ios_dylibs/scripts/vet_ipa.py base facebook.ipa
           FB_SHA256="$(shasum -a 256 facebook.ipa | cut -d' ' -f1)"
-          echo "FB_ASSET=$ASSET" >> "$GITHUB_ENV"
           echo "FB_SHA256=$FB_SHA256" >> "$GITHUB_ENV"
-          echo "Base: $ASSET, SHA-256 $FB_SHA256"
 
       - name: Prepare IPA (launcher icons, Emerald app icon, background audio + location)
         run: |
@@ -577,7 +569,7 @@ jobs:
               # Built with logging or without (the portal's release switch): the portal shows it for the newest release.
               "logging": os.environ.get("NXTFB_LOGGING", "1") == "1",
               "sha256": digest.hexdigest(),
-              # The Facebook IPA it was built on (fbn-ipa-latest), checked by vet_ipa.py: what each release shipped.
+              # The Facebook IPA it was built on, checked by vet_ipa.py: what each release shipped.
               "facebookSha256": os.environ.get("FB_SHA256", ""),
           }
           json.dump(meta, open(sys.argv[1], "w"), indent=2)
@@ -588,11 +580,11 @@ jobs:
           done
 
       - name: Publish release
-        # Published as the nxtwizard account; NXTWIZARD_RELEASES_TOKEN is a
-        # fine-grained token from that account scoped to nxtwizard/nxtfb.
+        # NXTWIZARD_RELEASES_TOKEN is a fine-grained token scoped to the
+        # release repository alone.
         env:
           GH_TOKEN: ${{ secrets.NXTWIZARD_RELEASES_TOKEN }}
-          RELEASE_REPO: nxtwizard/nxtfb
+          RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
         run: |
           if [ -z "$GH_TOKEN" ]; then echo "::error::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions): $IPA_OUT was built but cannot be published."; exit 1; fi
           TAG="nxtfb-ipa-$(date +%Y%m%d-%H%M%S)"
@@ -610,7 +602,7 @@ jobs:
 
           SHA-256:
           ${SHA_LINES}
-          - Facebook base ${FB_ASSET:-}: ${FB_SHA256:-}"
+          - Facebook base ${BASE_FILE:-}: ${FB_SHA256:-}"
           gh release create "$TAG" "$IPA_OUT" "$META_OUT" ${DUAL_FILES[@]+"${DUAL_FILES[@]}"} ios_dylibs/build/FBUsedFramework.framework.zip \
             --repo "$RELEASE_REPO" \
             --title "Easyfb ${APP_VERSION}" \

@@ -9,18 +9,17 @@ name: Build NXTWA production IPA
 #       - the main IPA keeps WhatsApp's own bundle ID (net.whatsapp.WhatsApp): a signer or jailbroken install
 #         replaces the App Store WhatsApp with it.
 #       - the Dual copy has its own bundle ID (net.nxt.WhatsApp): it installs beside the original WhatsApp.
-#   * published in the release repository (nxtwizard/nxtfb, beside Easyfb's, tag nxtwa-ipa-<time>), where the
+#   * published in the release repository (the secret RELEASE_REPO, beside Easyfb's, tag nxtwa-ipa-<time>), where the
 #     licensing service reads the newest nxtwa-ipa- release for the tweak's update check (licensing/functions,
 #     repo.mjs WA_RELEASE_PREFIX). Each IPA has a <same name>.json beside it (version, What's New, SHA-256).
-#     Publishing needs NXTWIZARD_RELEASES_TOKEN, a fine-grained token of the nxtwizard account scoped to
-#     nxtwizard/nxtfb — the same secret NXTFB uses.
+#     Publishing needs NXTWIZARD_RELEASES_TOKEN, a fine-grained token scoped to that repository alone: the same
+#     secret NXTFB uses.
 #
 # Test builds have their own workflow (easywa-ipa.yml): a Diagnostics screen and a log file, no release number,
 # released in the source repository (tag easywa-ipa-<time>). This workflow is production only.
 #
-# The base: the newest .ipa of the release `easywa-base` in the source repository (a decrypted WhatsApp IPA,
-# uploaded by hand, once per WhatsApp version — the portal's Administration page can replace it). A production
-# run stops if it is missing: a release without the IPA is no update.
+# The base: the decrypted WhatsApp IPA in use in the portal (Administration > Base IPAs), fetched with a pass of this
+# run (ios_dylibs/scripts/fetch_base.py). A production run stops without one: a release without the IPA is no update.
 #
 # Logging: NXTFB's production build turns its logs on or off from the portal's release switch
 # (tweakConfig/logging/release). Easywa's own switch (tweakConfig/logging/releaseEasywa) is read here and passed to
@@ -29,7 +28,8 @@ name: Build NXTWA production IPA
 # compiled out. Either way build.sh --production searches the binary for leaked log text and fails on any.
 #
 # Where it runs: in the repository that holds the sources, or in a separate runner repository that holds only
-# this file, whose logs are public. The sources are checked out from source_repo @ branch either way. Security,
+# this file, whose logs are public. There the secret SOURCE_REPO names the repository with the sources (this file does
+# not, and a log shows a secret as ***). They are checked out from it @ branch either way. Security,
 # as the other build workflows (ios_dylibs/PROJECT.md "Test-dylib workflows: the release hardening"): each secret
 # reaches only the steps that use it, never the whole job; actions/checkout is pinned to a commit and leaves no
 # credentials on disk; the inputs reach a script through the environment only; nothing built is left in the run's
@@ -41,9 +41,9 @@ on:
   workflow_dispatch:
     inputs:
       source_repo:
-        description: "Optional source repo containing ios_dylibs (owner/repo)"
+        description: "Another source repo containing ios_dylibs (owner/repo). Empty = the one in the secret SOURCE_REPO."
         required: false
-        default: "supulvinod/pro-nxt"
+        default: ""
         type: string
       branch:
         description: "Optional source branch"
@@ -67,6 +67,9 @@ concurrency:
 
 permissions:
   contents: write
+  # The pass the base IPA is fetched with (ios_dylibs/scripts/fetch_base.py): GitHub signs it for this run, so no key
+  # to where the bases are is kept in this repository.
+  id-token: write
 
 jobs:
   build:
@@ -79,19 +82,26 @@ jobs:
         # default line, quotes and a comment with it.
         env:
           SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
+          SOURCE_REPO_SECRET: ${{ secrets.SOURCE_REPO }}
           SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
           PUBLISH_TOKEN_SET: ${{ secrets.NXTWIZARD_RELEASES_TOKEN != '' }}
+          RELEASE_REPO_SET: ${{ secrets.RELEASE_REPO != '' }}
         run: |
           clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
           SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
           SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
-          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          # Where the sources are is not written here: this file is public where the builds run.
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="$(clean "${SOURCE_REPO_SECRET:-$GITHUB_REPOSITORY}")"
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
           echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
           echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
           echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH (production)"
           if [ "$PUBLISH_TOKEN_SET" != "true" ]; then
             echo "::error::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions): the IPA would be built but could not be published. Add it, as NXTFB needs it."
+            exit 1
+          fi
+          if [ "$RELEASE_REPO_SET" != "true" ]; then
+            echo "::error::The secret RELEASE_REPO is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions). It names the repository the releases go to (owner/repo)."
             exit 1
           fi
 
@@ -113,7 +123,7 @@ jobs:
           if [ -d "source/ios_dylibs/wa" ]; then
             echo "BUILD_ROOT=source/ios_dylibs" >> "$GITHUB_ENV"
           else
-            echo "::error::ios_dylibs/wa not found in $SOURCE_REPO@$SOURCE_BRANCH"
+            echo "::error::ios_dylibs/wa not found in $SOURCE_REPO@$SOURCE_BRANCH. In a repository that holds only this file, the secret SOURCE_REPO names the one with the sources (owner/repo): Settings > Secrets and variables > Actions."
             exit 1
           fi
           echo "Building commit $(git -C source log -1 --format='%H')"
@@ -177,20 +187,8 @@ jobs:
 
       - name: Fetch the WhatsApp base IPA
         working-directory: ${{ env.BUILD_ROOT }}
-        env:
-          # Reads the source repository's releases (the WhatsApp IPA).
-          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
         run: |
-          BASE_TAG="easywa-base"
-          # The newest .ipa in the release is the base, so a WhatsApp update is one upload.
-          ASSET=$(gh release view "$BASE_TAG" --repo "$SOURCE_REPO" --json assets \
-            --jq '[.assets[] | select(.name | endswith(".ipa"))] | sort_by(.createdAt) | last | .name // empty' 2>/dev/null || true)
-          if [ -z "$ASSET" ]; then
-            echo "::error::Release '$BASE_TAG' of $SOURCE_REPO has no .ipa asset this run can read. A production release needs the WhatsApp IPA: upload the decrypted WhatsApp IPA to that release (the portal's Administration page can do it)."
-            exit 1
-          fi
-          echo "Downloading $ASSET from $BASE_TAG"
-          gh release download "$BASE_TAG" --repo "$SOURCE_REPO" --pattern "$ASSET" --output wa/build/base.ipa --clobber
+          python3 scripts/fetch_base.py whatsapp wa/build/base.ipa
           echo "EASYWA_BASE=wa/build/base.ipa" >> "$GITHUB_ENV"
 
       - name: Make the Easywa IPAs (main and Dual)
@@ -263,13 +261,12 @@ jobs:
           ls -lh "$MAIN_OUT" "$DUAL_OUT"
 
       - name: Publish production release
-        # Published as the nxtwizard account, beside Easyfb's releases; NXTWIZARD_RELEASES_TOKEN is a fine-grained
-        # token from that account scoped to nxtwizard/nxtfb. The service reads the newest nxtwa-ipa- release there
-        # for the tweak's update check.
+        # Beside Easyfb's releases; NXTWIZARD_RELEASES_TOKEN is a fine-grained token scoped to that repository. The
+        # service reads the newest nxtwa-ipa- release there for the tweak's update check.
         working-directory: ${{ env.BUILD_ROOT }}
         env:
           GH_TOKEN: ${{ secrets.NXTWIZARD_RELEASES_TOKEN }}
-          RELEASE_REPO: nxtwizard/nxtfb
+          RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
         run: |
           TAG="nxtwa-ipa-$(date +%Y%m%d-%H%M%S)"
           # The releases this one replaces, listed now and deleted only once it is published: the update check
@@ -337,5 +334,5 @@ jobs:
             echo "- Main IPA: ${EASYWA_IPA:-not made} (net.whatsapp.WhatsApp — replaces the original; same-id install not yet device-validated)"
             echo "- Dual copy: ${EASYWA_DUAL:-not made} (net.nxt.WhatsApp — installs beside the original)"
             echo "- Logging: $([ "${NXTWA_LOGGING:-1}" = 1 ] && echo "on (sealed, templates coded through the portal codebook)" || echo "off (compiled out)")"
-            echo "- Published to: nxtwizard/nxtfb, tag nxtwa-ipa-<time>"
+            echo "- Published in the release repository, tag nxtwa-ipa-<time>"
           } >> "$GITHUB_STEP_SUMMARY"

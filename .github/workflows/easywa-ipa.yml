@@ -5,15 +5,15 @@ name: Build Easywa IPA
 #
 # TEST BUILDS ONLY: a Diagnostics screen and a log file, no release number. Released in the source repository
 # (tag easywa-ipa-<time>; the release of the run before is replaced). Builds for users are a separate workflow,
-# .github/workflows/nxtwa-ipa.yml (numbered, published to nxtwizard/nxtfb, read by the update check), as Easyfb's
+# .github/workflows/nxtwa-ipa.yml (numbered, published for the update check), as Easyfb's
 # test builds (easyfb-dylib.yml) and production builds (nxtfb-ipa.yml) are separate.
 #
-# The base: the newest .ipa of the release `easywa-base` in the source repository (a decrypted WhatsApp IPA,
-# uploaded by hand, once per WhatsApp version — the portal's Administration page can replace it). Without it a
-# run still builds and releases the dylib, and says so.
+# The base: the decrypted WhatsApp IPA in use in the portal (Administration > Base IPAs), fetched with a pass of this
+# run (ios_dylibs/scripts/fetch_base.py). Without one a run still builds and releases the dylib, and says so.
 #
 # Where it runs: in the repository that holds the sources, or in a separate runner repository that holds only
-# this file, whose logs are public. The sources are checked out from source_repo @ branch either way.
+# this file, whose logs are public. There the secret SOURCE_REPO names the repository with the sources (this file does
+# not, and a log shows a secret as ***). They are checked out from it @ branch either way.
 # Security, as the other build workflows (ios_dylibs/PROJECT.md "Test-dylib workflows: the release hardening"):
 # each secret reaches only the steps that use it, never the whole job; actions/checkout is pinned to a commit and
 # leaves no credentials on disk; the inputs reach a script through the environment only; nothing built is left in
@@ -25,9 +25,9 @@ on:
   workflow_dispatch:
     inputs:
       source_repo:
-        description: "Optional source repo containing ios_dylibs (owner/repo)"
+        description: "Another source repo containing ios_dylibs (owner/repo). Empty = the one in the secret SOURCE_REPO."
         required: false
-        default: "supulvinod/pro-nxt"
+        default: ""
         type: string
       branch:
         description: "Optional source branch"
@@ -41,6 +41,9 @@ concurrency:
 
 permissions:
   contents: write
+  # The pass the base IPA is fetched with (ios_dylibs/scripts/fetch_base.py): GitHub signs it for this run, so no key
+  # to where the bases are is kept in this repository.
+  id-token: write
 
 jobs:
   build:
@@ -53,12 +56,14 @@ jobs:
         # default line, quotes and a comment with it.
         env:
           SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
+          SOURCE_REPO_SECRET: ${{ secrets.SOURCE_REPO }}
           SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
         run: |
           clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
           SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
           SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
-          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="supulvinod/pro-nxt"
+          # Where the sources are is not written here: this file is public where the builds run.
+          [ -n "$SOURCE_REPO" ] || SOURCE_REPO="$(clean "${SOURCE_REPO_SECRET:-$GITHUB_REPOSITORY}")"
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
           echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
           echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
@@ -82,7 +87,7 @@ jobs:
           if [ -d "source/ios_dylibs/wa" ]; then
             echo "BUILD_ROOT=source/ios_dylibs" >> "$GITHUB_ENV"
           else
-            echo "::error::ios_dylibs/wa not found in $SOURCE_REPO@$SOURCE_BRANCH"
+            echo "::error::ios_dylibs/wa not found in $SOURCE_REPO@$SOURCE_BRANCH. In a repository that holds only this file, the secret SOURCE_REPO names the one with the sources (owner/repo): Settings > Secrets and variables > Actions."
             exit 1
           fi
           echo "Building commit $(git -C source log -1 --format='%H')"
@@ -108,22 +113,10 @@ jobs:
 
       - name: Fetch the WhatsApp base IPA
         working-directory: ${{ env.BUILD_ROOT }}
-        env:
-          # Reads the source repository's releases (the WhatsApp IPA).
-          GH_TOKEN: ${{ secrets.SOURCE_REPO_PAT || github.token }}
         run: |
-          BASE_TAG="easywa-base"
-          # The newest .ipa in the release is the base, so a WhatsApp update is one upload.
-          ASSET=$(gh release view "$BASE_TAG" --repo "$SOURCE_REPO" --json assets \
-            --jq '[.assets[] | select(.name | endswith(".ipa"))] | sort_by(.createdAt) | last | .name // empty' 2>/dev/null || true)
-          if [ -z "$ASSET" ]; then
-            echo "::warning::Release '$BASE_TAG' of $SOURCE_REPO has no .ipa asset this run can read, so only EasyWA.dylib is released. Upload the decrypted WhatsApp IPA to that release to get the Easywa IPA."
-            echo "EASYWA_BASE=" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "Downloading $ASSET from $BASE_TAG"
-          gh release download "$BASE_TAG" --repo "$SOURCE_REPO" --pattern "$ASSET" --output wa/build/base.ipa --clobber
-          echo "EASYWA_BASE=wa/build/base.ipa" >> "$GITHUB_ENV"
+          # None in place: a warning, and only EasyWA.dylib is released.
+          python3 scripts/fetch_base.py whatsapp wa/build/base.ipa --optional
+          [ ! -f wa/build/base.ipa ] || echo "EASYWA_BASE=wa/build/base.ipa" >> "$GITHUB_ENV"
 
       - name: Make the Easywa IPA
         if: env.EASYWA_BASE != ''
@@ -158,7 +151,7 @@ jobs:
             FILES+=("$EASYWA_IPA")
             WHAT="WhatsApp ${WHATSAPP_VERSION} with EasyWA.dylib, bundle ID net.nxt.WhatsApp. Not signed: sign it when you install it (Feather, ESign, AltStore, Sideloadly)."
           else
-            WHAT="EasyWA.dylib only: the release easywa-base has no WhatsApp IPA to put it in."
+            WHAT="EasyWA.dylib only: there is no WhatsApp base to put it in."
           fi
           SHA_LINES="$(for FILE in "${FILES[@]}"; do printf -- '- %s: %s\n' "$(basename "$FILE")" "$(shasum -a 256 "$FILE" | cut -d' ' -f1)"; done)"
           gh release create "$TAG" "${FILES[@]}" \

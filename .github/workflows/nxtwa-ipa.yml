@@ -9,7 +9,7 @@ name: Build NXTWA production IPA
 #       - the main IPA keeps WhatsApp's own bundle ID (net.whatsapp.WhatsApp): a signer or jailbroken install
 #         replaces the App Store WhatsApp with it.
 #       - the Dual copy has its own bundle ID (net.nxt.WhatsApp): it installs beside the original WhatsApp.
-#   * published in the release repository (the secret RELEASE_REPO, beside Easyfb's, tag nxtwa-ipa-<time>), where the
+#   * published in the release repository (the sources name it; beside Easyfb's, tag nxtwa-ipa-<time>), where the
 #     licensing service reads the newest nxtwa-ipa- release for the tweak's update check (licensing/functions,
 #     repo.mjs WA_RELEASE_PREFIX). Each IPA has a <same name>.json beside it (version, What's New, SHA-256).
 #     Publishing needs NXTWIZARD_RELEASES_TOKEN, a fine-grained token scoped to that repository alone: the same
@@ -81,27 +81,23 @@ jobs:
         # value would run as code). The value alone: the runner may hand a field over as the raw rest of its
         # default line, quotes and a comment with it.
         env:
-          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
           SOURCE_REPO_SECRET: ${{ secrets.SOURCE_REPO }}
           SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
           PUBLISH_TOKEN_SET: ${{ secrets.NXTWIZARD_RELEASES_TOKEN != '' }}
-          RELEASE_REPO_SET: ${{ secrets.RELEASE_REPO != '' }}
         run: |
           clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
-          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          # Where the sources are is not written here, and no line of the log shows it: both are public where the builds run.
+          # So it is read from the event file of the run: what a step is given as env, or by an expression, is printed.
+          SOURCE_REPO="$(clean "$(jq -r '.inputs.source_repo // .client_payload.source_repo // ""' "$GITHUB_EVENT_PATH")")"
           SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
-          # Where the sources are is not written here: this file is public where the builds run.
           [ -n "$SOURCE_REPO" ] || SOURCE_REPO="$(clean "${SOURCE_REPO_SECRET:-$GITHUB_REPOSITORY}")"
+          [ "$SOURCE_REPO" = "$GITHUB_REPOSITORY" ] || printf '::add-mask::%s\n' "$SOURCE_REPO" "${SOURCE_REPO%%/*}"
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
           echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
           echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
           echo "Using source: $SOURCE_REPO@$SOURCE_BRANCH (production)"
           if [ "$PUBLISH_TOKEN_SET" != "true" ]; then
             echo "::error::The secret NXTWIZARD_RELEASES_TOKEN is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions): the IPA would be built but could not be published. Add it, as NXTFB needs it."
-            exit 1
-          fi
-          if [ "$RELEASE_REPO_SET" != "true" ]; then
-            echo "::error::The secret RELEASE_REPO is not set in $GITHUB_REPOSITORY (Settings > Secrets and variables > Actions). It names the repository the releases go to (owner/repo)."
             exit 1
           fi
 
@@ -127,6 +123,12 @@ jobs:
             exit 1
           fi
           echo "Building commit $(git -C source log -1 --format='%H')"
+
+      - name: Resolve release repository
+        # RELEASE_REPO for the step that publishes: the sources say where the releases go, so no secret has to. Hidden in the
+        # log before anything prints it.
+        working-directory: ${{ env.BUILD_ROOT }}
+        run: bash scripts/release_repo.sh
 
       - name: Check release version
         # This production run's number: the current release (wa/PRODUCTION_VERSION) + 0.0.1, or a higher number
@@ -266,7 +268,6 @@ jobs:
         working-directory: ${{ env.BUILD_ROOT }}
         env:
           GH_TOKEN: ${{ secrets.NXTWIZARD_RELEASES_TOKEN }}
-          RELEASE_REPO: ${{ secrets.RELEASE_REPO }}
         run: |
           TAG="nxtwa-ipa-$(date +%Y%m%d-%H%M%S)"
           # The releases this one replaces, listed now and deleted only once it is published: the update check

@@ -55,15 +55,16 @@ jobs:
         # value would run as code). The value alone: the runner may hand a field over as the raw rest of its
         # default line, quotes and a comment with it.
         env:
-          SOURCE_REPO_INPUT: ${{ github.event.inputs.source_repo || github.event.client_payload.source_repo }}
           SOURCE_REPO_SECRET: ${{ secrets.SOURCE_REPO }}
           SOURCE_BRANCH_INPUT: ${{ github.event.inputs.branch || github.event.client_payload.branch }}
         run: |
           clean() { printf '%s' "${1%%#*}" | tr -d "\"' \t\r\n"; }
-          SOURCE_REPO="$(clean "$SOURCE_REPO_INPUT")"
+          # Where the sources are is not written here, and no line of the log shows it: both are public where the builds run.
+          # So it is read from the event file of the run: what a step is given as env, or by an expression, is printed.
+          SOURCE_REPO="$(clean "$(jq -r '.inputs.source_repo // .client_payload.source_repo // ""' "$GITHUB_EVENT_PATH")")"
           SOURCE_BRANCH="$(clean "$SOURCE_BRANCH_INPUT")"
-          # Where the sources are is not written here: this file is public where the builds run.
           [ -n "$SOURCE_REPO" ] || SOURCE_REPO="$(clean "${SOURCE_REPO_SECRET:-$GITHUB_REPOSITORY}")"
+          [ "$SOURCE_REPO" = "$GITHUB_REPOSITORY" ] || printf '::add-mask::%s\n' "$SOURCE_REPO" "${SOURCE_REPO%%/*}"
           [ -n "$SOURCE_BRANCH" ] || SOURCE_BRANCH="main"
           echo "SOURCE_REPO=$SOURCE_REPO" >> "$GITHUB_ENV"
           echo "SOURCE_BRANCH=$SOURCE_BRANCH" >> "$GITHUB_ENV"
